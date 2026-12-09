@@ -57,6 +57,12 @@ class SettingsManager {
       autoCleanup: true,
       maxProcesses: 10,
       minimizeToTray: false,
+      // 心跳监控设置
+      heartbeatEnabled: true,
+      heartbeatInterval: 10000, // 10秒
+      heartbeatFailureThreshold: 3, // 3次失败
+      heartbeatNotifications: true,
+      heartbeatLogging: true,
       updatedAt: new Date().toISOString()
     };
   }
@@ -70,16 +76,16 @@ class SettingsManager {
       console.log('SettingsManager: 开始读取设置数据文件:', this.dataFile);
       const data = await fs.readFile(this.dataFile, 'utf8');
       this.settings = JSON.parse(data);
-      
+
       // 确保所有默认设置字段都存在
       const defaultSettings = this.getDefaultSettings();
       this.settings = { ...defaultSettings, ...this.settings };
-      
+
       console.log('SettingsManager: 成功读取设置数据');
       return { success: true, settings: this.settings };
     } catch (error) {
       console.error('SettingsManager: 读取设置数据失败:', error.message);
-      
+
       // 如果文件不存在，尝试创建初始数据
       if (error.code === 'ENOENT') {
         console.log('SettingsManager: 设置文件不存在，创建初始数据...');
@@ -102,7 +108,7 @@ class SettingsManager {
     try {
       // 加载当前设置
       await this.loadSettings();
-      
+
       // 合并新设置
       this.settings = {
         ...this.settings,
@@ -113,7 +119,7 @@ class SettingsManager {
       // 写入文件
       await fs.writeFile(this.dataFile, JSON.stringify(this.settings, null, 2), 'utf8');
       console.log('SettingsManager: 设置已保存');
-      
+
       return { success: true, settings: this.settings };
     } catch (error) {
       console.error('SettingsManager: 保存设置失败:', error.message);
@@ -127,7 +133,7 @@ class SettingsManager {
       if (!success) {
         throw new Error('无法加载设置');
       }
-      
+
       return { success: true, value: settings[key] };
     } catch (error) {
       console.error(`SettingsManager: 获取设置 ${key} 失败:`, error.message);
@@ -136,4 +142,4 @@ class SettingsManager {
   }
 }
 
-module.exports = SettingsManager; 
+module.exports = SettingsManager;

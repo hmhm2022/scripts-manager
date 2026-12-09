@@ -83,6 +83,9 @@ console.error = (...args) => {
   originalConsoleError.apply(console, args);
 };
 
+// 导入日志配置（必须在其他模块之前初始化）
+const { appLog, heartbeatLog } = require('./app/main/logger-config');
+
 // 导入业务逻辑模块
 const ScriptManager = require('./app/main/script-manager');
 const ScriptExecutor = require('./app/main/script-executor');
@@ -102,6 +105,7 @@ class ScriptManagerApp {
     }
 
     console.log('获取单实例锁成功，继续启动应用');
+    appLog.info('Scripts Manager 启动，日志系统已初始化');
 
     this.mainWindow = null;
     this.tray = null;
@@ -109,7 +113,7 @@ class ScriptManagerApp {
     this.scriptExecutor = new ScriptExecutor();
     this.fileManager = new FileManager();
     this.settingsManager = new SettingsManager();
-    this.taskScheduler = new TaskScheduler(this.scriptExecutor, this.scriptManager);
+    this.taskScheduler = null; // 延迟初始化，等待tray创建
 
     this.initializeApp();
   }
@@ -508,6 +512,108 @@ class ScriptManagerApp {
         return { success: false, error: error.message };
       }
     });
+
+    // 心跳监控相关IPC
+    ipcMain.handle('get-heartbeat-status', async () => {
+      try {
+        if (!this.taskScheduler) {
+          return { success: false, error: 'TaskScheduler未初始化' };
+        }
+        const status = this.taskScheduler.getHeartbeatStatus();
+        return { success: true, status };
+      } catch (error) {
+        console.error('获取心跳状态失败:', error);
+        return { success: false, error: error.message };
+      }
+    });
+
+    ipcMain.handle('trigger-heartbeat-check', async () => {
+      try {
+        if (!this.taskScheduler) {
+          return { success: false, error: 'TaskScheduler未初始化' };
+        }
+        const result = await this.taskScheduler.triggerHeartbeatCheck();
+        return { success: true, result };
+      } catch (error) {
+        console.error('手动触发心跳检查失败:', error);
+        return { success: false, error: error.message };
+      }
+    });
+
+    ipcMain.handle('get-heartbeat-history', async (event, limit = 20) => {
+      try {
+        if (!this.taskScheduler) {
+          return { success: false, error: 'TaskScheduler未初始化' };
+        }
+        const history = this.taskScheduler.getHeartbeatHistory(limit);
+        return { success: true, history };
+      } catch (error) {
+        console.error('获取心跳历史失败:', error);
+        return { success: false, error: error.message };
+      }
+    });
+
+    // 心跳监控测试相关IPC
+    ipcMain.handle('simulate-heartbeat-failure', async (event, type) => {
+      try {
+        if (!this.taskScheduler) {
+          return { success: false, error: 'TaskScheduler未初始化' };
+        }
+        this.taskScheduler.simulateFailure(type);
+        return { success: true, message: `已启用${type}故障模拟` };
+      } catch (error) {
+        console.error('模拟心跳故障失败:', error);
+        return { success: false, error: error.message };
+      }
+    });
+
+    ipcMain.handle('reset-heartbeat-simulation', async (event, type = null) => {
+      try {
+        if (!this.taskScheduler) {
+          return { success: false, error: 'TaskScheduler未初始化' };
+        }
+        this.taskScheduler.resetSimulation(type);
+        return { success: true, message: type ? `已重置${type}故障模拟` : '已重置所有故障模拟' };
+      } catch (error) {
+        console.error('重置心跳模拟失败:', error);
+        return { success: false, error: error.message };
+      }
+    });
+
+    ipcMain.handle('update-heartbeat-config', async (event, config) => {
+      try {
+        if (!this.taskScheduler) {
+          return { success: false, error: 'TaskScheduler未初始化' };
+        }
+
+        // 更新心跳监控配置
+        const result = await this.taskScheduler.updateHeartbeatConfig(config);
+
+        if (result) {
+          return { success: true, message: '心跳监控配置已更新' };
+        } else {
+          return { success: false, error: '更新心跳监控配置失败' };
+        }
+      } catch (error) {
+        console.error('更新心跳监控配置失败:', error);
+        return { success: false, error: error.message };
+      }
+    });
+
+    // 测试托盘通知
+    ipcMain.handle('test-tray-notification', async (event) => {
+      try {
+        if (!this.taskScheduler || !this.taskScheduler.heartbeatMonitor) {
+          return { success: false, error: 'HeartbeatMonitor未初始化' };
+        }
+
+        const result = this.taskScheduler.heartbeatMonitor.notificationManager.testTrayNotification();
+        return { success: result, message: result ? '托盘通知测试成功' : '托盘通知测试失败' };
+      } catch (error) {
+        console.error('测试托盘通知失败:', error);
+        return { success: false, error: error.message };
+      }
+    });
   }
 
   createTray() {
@@ -617,6 +723,20 @@ class ScriptManagerApp {
       }
     });
     console.log('托盘点击事件设置完成');
+
+    // 托盘创建完成后，初始化TaskScheduler
+    this.initializeTaskScheduler();
+  }
+
+  // 初始化TaskScheduler（在托盘创建后）
+  initializeTaskScheduler() {
+    try {
+      const TaskScheduler = require('./app/main/task-scheduler');
+      this.taskScheduler = new TaskScheduler(this.scriptExecutor, this.scriptManager, this.tray);
+      console.log('TaskScheduler初始化完成，心跳监控已启动');
+    } catch (error) {
+      console.error('TaskScheduler初始化失败:', error);
+    }
   }
 
   getFileFiltersForPlatform() {

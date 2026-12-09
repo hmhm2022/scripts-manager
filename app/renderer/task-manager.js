@@ -6,7 +6,22 @@ class TaskManager {
   constructor() {
     this.tasks = new Map();
     this.currentScript = null;
+    this.executionDetailEscHandler = null;
     this.init();
+  }
+
+  /**
+   * 转义写入 HTML 的动态文本，避免引号或标签破坏页面结构
+   */
+  escapeHtml(value) {
+    const replacements = {
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    };
+    return String(value ?? '').replace(/[&<>"']/g, char => replacements[char]);
   }
 
   init() {
@@ -45,11 +60,16 @@ class TaskManager {
    * 显示任务管理界面
    */
   showTaskManager() {
+    this.clearExecutionDetailEscHandler();
+
     const modalBody = document.getElementById('modal-body');
     const modalTitle = document.getElementById('modal-title');
 
     modalTitle.textContent = '定时任务管理';
     modalBody.innerHTML = this.renderTaskManagerHTML();
+
+    // 恢复正常的模态框关闭行为
+    this.resetModalCloseHandler();
 
     // 显示模态框
     document.getElementById('modal-overlay').style.display = 'flex';
@@ -262,33 +282,85 @@ class TaskManager {
   renderTaskItem(task) {
     const scheduleText = this.formatSchedule(task.schedule);
     const nextRunText = task.nextRun ?
-      `下次运行: ${new Date(task.nextRun).toLocaleString()}` :
+      `下次执行: ${new Date(task.nextRun).toLocaleString()}` :
       '未调度';
 
+    // 格式化执行结果
+    const executionResultHtml = this.formatExecutionResult(task);
+
+    // 格式化本次执行时间
+    const lastExecutionTime = task.lastResult ?
+      `本次执行: ${new Date(task.lastResult.timestamp).toLocaleString()}` :
+      '暂无执行记录';
+
     return `
-      <div class="task-item ${task.enabled ? 'enabled' : ''}" data-task-id="${task.id}">
+      <div class="task-item ${task.enabled ? 'enabled' : ''}" data-task-id="${this.escapeHtml(task.id)}">
         <div class="task-info">
-          <div class="task-name">${task.name}</div>
+          <div class="task-header">
+            <div class="task-name">${this.escapeHtml(task.name)}</div>
+            ${executionResultHtml}
+          </div>
           <div class="task-schedule">${scheduleText}</div>
+          <div class="task-last-run">${lastExecutionTime}</div>
           <div class="task-next-run">${nextRunText}</div>
         </div>
         <div class="task-actions">
           <button class="task-toggle ${task.enabled ? 'enabled' : 'disabled'}"
-                  data-task-id="${task.id}" data-action="toggle">
+                  data-task-id="${this.escapeHtml(task.id)}" data-action="toggle">
             ${task.enabled ? '禁用' : '启用'}
           </button>
           <button class="btn btn-sm btn-secondary"
-                  data-task-id="${task.id}" data-action="run">
+                  data-task-id="${this.escapeHtml(task.id)}" data-action="run">
             立即执行
           </button>
           <button class="btn btn-sm btn-secondary"
-                  data-task-id="${task.id}" data-action="edit">
+                  data-task-id="${this.escapeHtml(task.id)}" data-action="edit">
             编辑
           </button>
           <button class="btn btn-sm btn-danger"
-                  data-task-id="${task.id}" data-action="delete">
+                  data-task-id="${this.escapeHtml(task.id)}" data-action="delete">
             删除
           </button>
+        </div>
+      </div>
+    `;
+  }
+
+  /**
+   * 格式化执行结果显示
+   */
+  formatExecutionResult(task) {
+    if (!task.lastResult) {
+      return '<div class="task-execution-result no-result">暂无执行记录</div>';
+    }
+
+    const result = task.lastResult;
+    const statusClass = result.success ? 'success' : 'failed';
+    const statusText = result.success ? '成功' : '失败';
+    const executionTime = new Date(result.timestamp).toLocaleString();
+    const duration = result.duration ? `${result.duration}ms` : '';
+
+    // 构建详细信息用于悬浮显示
+    let detailInfo = `执行时间: ${executionTime}`;
+    if (duration) {
+      detailInfo += `\n持续时间: ${duration}`;
+    }
+    if (result.message && result.message !== '执行成功') {
+      detailInfo += `\n详情: ${result.message}`;
+    }
+
+    const safeDetailInfo = this.escapeHtml(detailInfo);
+    const safeTaskId = this.escapeHtml(task.id);
+    const safeResult = this.escapeHtml(JSON.stringify(result));
+
+    return `
+      <div class="task-execution-result ${statusClass}">
+        <div class="execution-status-simple"
+             title="${safeDetailInfo}"
+             data-task-id="${safeTaskId}"
+             data-result='${safeResult}'>
+          <span class="status-indicator ${statusClass}"></span>
+          <span class="status-text clickable">${statusText}</span>
         </div>
       </div>
     `;
@@ -318,6 +390,147 @@ class TaskManager {
             break;
         }
       });
+    });
+
+    // 绑定执行结果点击事件
+    document.querySelectorAll('.execution-status-simple').forEach(statusEl => {
+      statusEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.showExecutionDetails(statusEl);
+      });
+    });
+  }
+
+  /**
+   * 显示执行详情
+   */
+  showExecutionDetails(statusEl) {
+    try {
+      const resultData = JSON.parse(statusEl.dataset.result);
+      const taskId = statusEl.dataset.taskId;
+      const task = this.tasks.get(taskId);
+
+      if (!task || !resultData) return;
+
+      const executionTime = new Date(resultData.timestamp).toLocaleString();
+      const duration = resultData.duration ? `${resultData.duration}ms` : '未知';
+      const statusText = resultData.success ? '执行成功' : '执行失败';
+      const statusClass = resultData.success ? 'success' : 'error';
+
+      const detailsHtml = `
+        <div class="execution-details">
+          <h4>任务执行详情</h4>
+          <div class="detail-item">
+            <span class="detail-label">任务名称:</span>
+            <span class="detail-value">${this.escapeHtml(task.name)}</span>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">执行状态:</span>
+            <span class="detail-value ${statusClass}">${statusText}</span>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">执行时间:</span>
+            <span class="detail-value">${executionTime}</span>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">持续时间:</span>
+            <span class="detail-value">${duration}</span>
+          </div>
+          ${resultData.message && resultData.message !== '执行成功' ? `
+          <div class="detail-item">
+            <span class="detail-label">详细信息:</span>
+            <span class="detail-value">${this.escapeHtml(resultData.message)}</span>
+          </div>
+          ` : ''}
+        </div>
+      `;
+
+      // 显示在模态框中
+      this.showModal('执行详情', detailsHtml);
+    } catch (error) {
+      console.error('显示执行详情失败:', error);
+    }
+  }
+
+  /**
+   * 显示模态框
+   */
+  showModal(title, content) {
+    const modalTitle = document.getElementById('modal-title');
+    const modalBody = document.getElementById('modal-body');
+
+    if (modalTitle) modalTitle.textContent = title;
+    if (modalBody) modalBody.innerHTML = content;
+
+    // 添加返回按钮到详情模态框
+    if (title === '执行详情') {
+      const backButton = `
+        <div class="modal-actions" style="margin-top: 20px; text-align: center;">
+          <button class="btn btn-secondary" onclick="window.taskManager.showTaskManager()">返回任务管理</button>
+        </div>
+      `;
+      modalBody.innerHTML += backButton;
+
+      // 为执行详情弹窗添加特殊的关闭处理
+      this.setupExecutionDetailCloseHandler();
+    }
+
+    document.getElementById('modal-overlay').style.display = 'flex';
+  }
+
+  /**
+   * 设置执行详情弹窗的关闭处理
+   */
+  setupExecutionDetailCloseHandler() {
+    this.clearExecutionDetailEscHandler();
+
+    const modalClose = document.getElementById('modal-close');
+
+    // 移除现有的事件监听器
+    const newModalClose = modalClose.cloneNode(true);
+    modalClose.parentNode.replaceChild(newModalClose, modalClose);
+
+    // 添加新的事件监听器，点击关闭按钮时返回任务管理
+    newModalClose.addEventListener('click', () => {
+      this.clearExecutionDetailEscHandler();
+      this.showTaskManager();
+    });
+
+    // ESC键处理
+    this.executionDetailEscHandler = (e) => {
+      if (e.key === 'Escape') {
+        this.clearExecutionDetailEscHandler();
+        this.showTaskManager();
+      }
+    };
+    document.addEventListener('keydown', this.executionDetailEscHandler);
+  }
+
+  /**
+   * 移除执行详情使用的 Escape 监听器
+   */
+  clearExecutionDetailEscHandler() {
+    if (this.executionDetailEscHandler) {
+      document.removeEventListener('keydown', this.executionDetailEscHandler);
+      this.executionDetailEscHandler = null;
+    }
+  }
+
+  /**
+   * 重置模态框关闭处理为默认行为
+   */
+  resetModalCloseHandler() {
+    this.clearExecutionDetailEscHandler();
+
+    const modalClose = document.getElementById('modal-close');
+
+    // 移除现有的事件监听器
+    const newModalClose = modalClose.cloneNode(true);
+    modalClose.parentNode.replaceChild(newModalClose, modalClose);
+
+    // 恢复默认的关闭行为（完全关闭模态框）
+    newModalClose.addEventListener('click', () => {
+      document.getElementById('modal-overlay').style.display = 'none';
     });
   }
 
@@ -559,7 +772,7 @@ class TaskManager {
         this.showNotification('任务创建成功', 'success');
         // 返回任务管理界面并刷新列表
         this.showTaskManager();
-        
+
         // 刷新脚本管理器的脚本卡片，显示最新的定时任务状态
         if (window.scriptManager) {
           window.scriptManager.refreshScripts();
@@ -584,7 +797,7 @@ class TaskManager {
       if (result.success) {
         this.showNotification(`任务已${task.enabled ? '禁用' : '启用'}`, 'success');
         this.refreshTaskList();
-        
+
         // 刷新脚本管理器的脚本卡片，显示最新的定时任务状态
         if (window.scriptManager) {
           window.scriptManager.refreshScripts();
@@ -826,7 +1039,7 @@ class TaskManager {
         this.showNotification('任务修改成功', 'success');
         // 返回任务管理界面并刷新列表
         this.showTaskManager();
-        
+
         // 刷新脚本管理器的脚本卡片，显示最新的定时任务状态
         if (window.scriptManager) {
           window.scriptManager.refreshScripts();
@@ -859,7 +1072,7 @@ class TaskManager {
       if (result.success) {
         this.showNotification('任务已删除', 'success');
         this.refreshTaskList();
-        
+
         // 刷新脚本管理器的脚本卡片，显示最新的定时任务状态
         if (window.scriptManager) {
           window.scriptManager.refreshScripts();

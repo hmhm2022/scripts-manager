@@ -87,6 +87,9 @@ class ScriptManager {
       // 更新统计信息
       this.updateStatistics();
 
+      // 初始化心跳状态管理
+      await this.initializeHeartbeatStatus();
+
       console.log('脚本管理器初始化完成');
     } catch (error) {
       console.error('初始化失败:', error);
@@ -118,6 +121,12 @@ class ScriptManager {
     this.elements.totalScripts = document.getElementById('total-scripts');
     this.elements.runningScripts = document.getElementById('running-scripts');
     this.elements.lastUpdate = document.getElementById('last-update');
+
+    // 心跳状态相关元素
+    this.elements.heartbeatStatus = document.getElementById('heartbeat-status');
+    this.elements.heartbeatIcon = document.getElementById('heartbeat-icon');
+    this.elements.heartbeatText = document.getElementById('heartbeat-text');
+    this.elements.heartbeatTime = document.getElementById('heartbeat-time');
 
     // 模态对话框
     this.elements.modalOverlay = document.getElementById('modal-overlay');
@@ -191,6 +200,11 @@ class ScriptManager {
     document.getElementById('github-link')?.addEventListener('click', (e) => {
       e.preventDefault();
       this.openGitHubRepository();
+    });
+
+    // 心跳状态点击事件
+    this.elements.heartbeatStatus?.addEventListener('click', () => {
+      this.triggerManualHeartbeatCheck();
     });
 
     // 模态对话框关闭
@@ -794,6 +808,22 @@ class ScriptManager {
       if (autoRefresh) autoRefresh.checked = this.settings.autoRefresh !== false;
       if (showNotifications) showNotifications.checked = this.settings.showNotifications !== false;
       if (minimizeToTray) minimizeToTray.checked = this.settings.minimizeToTray === true;
+
+      // 心跳监控设置
+      const heartbeatEnabled = document.getElementById('heartbeat-enabled');
+      const heartbeatInterval = document.getElementById('heartbeat-interval');
+      const heartbeatFailureThreshold = document.getElementById('heartbeat-failure-threshold');
+      const heartbeatNotifications = document.getElementById('heartbeat-notifications');
+      const heartbeatLogging = document.getElementById('heartbeat-logging');
+
+      if (heartbeatEnabled) heartbeatEnabled.checked = this.settings.heartbeatEnabled !== false;
+      if (heartbeatInterval) heartbeatInterval.value = this.settings.heartbeatInterval || 10000;
+      if (heartbeatFailureThreshold) heartbeatFailureThreshold.value = this.settings.heartbeatFailureThreshold || 3;
+      if (heartbeatNotifications) heartbeatNotifications.checked = this.settings.heartbeatNotifications !== false;
+      if (heartbeatLogging) heartbeatLogging.checked = this.settings.heartbeatLogging !== false;
+
+      // 更新心跳设置的可见性
+      this.updateHeartbeatSettingsVisibility();
     }
 
     this.setupSettingsModalEvents();
@@ -933,6 +963,92 @@ class ScriptManager {
           </label>
         </div>
 
+        <div class="form-group">
+          <label class="form-label">通知测试</label>
+          <button type="button" class="btn btn-secondary" id="test-tray-notification-btn">
+            <span class="btn-icon">🧪</span>
+            测试托盘通知
+          </button>
+          <small class="form-help">点击此按钮测试托盘气球通知功能是否正常工作（需开启Windows通知）</small>
+        </div>
+
+        <!-- 心跳监控设置 -->
+        <div class="settings-section">
+          <h3 class="section-title">
+            <span class="section-icon">💓</span>
+            心跳监控
+          </h3>
+
+          <div class="form-group">
+            <label class="checkbox-label">
+              <input type="checkbox" id="heartbeat-enabled" checked>
+              <span>启用心跳监控</span>
+            </label>
+            <small class="form-help">定期检查系统健康状态，包括调度器、任务和环境依赖</small>
+          </div>
+
+          <div class="form-group" id="heartbeat-settings">
+            <label class="form-label">监控间隔</label>
+            <select class="form-select" id="heartbeat-interval">
+              <option value="5000">5秒</option>
+              <option value="10000" selected>10秒</option>
+              <option value="15000">15秒</option>
+              <option value="30000">30秒</option>
+              <option value="60000">1分钟</option>
+            </select>
+            <small class="form-help">心跳检查的时间间隔</small>
+          </div>
+
+          <div class="form-group" id="heartbeat-threshold-group">
+            <label class="form-label">失败阈值</label>
+            <select class="form-select" id="heartbeat-failure-threshold">
+              <option value="1">1次</option>
+              <option value="2">2次</option>
+              <option value="3" selected>3次</option>
+              <option value="5">5次</option>
+            </select>
+            <small class="form-help">连续失败多少次后触发通知和恢复操作</small>
+          </div>
+
+          <div class="form-group" id="heartbeat-notifications-group">
+            <label class="checkbox-label">
+              <input type="checkbox" id="heartbeat-notifications" checked>
+              <span>启用心跳通知</span>
+            </label>
+            <small class="form-help">当检测到异常时发送系统通知</small>
+          </div>
+
+          <div class="form-group" id="heartbeat-logging-group">
+            <label class="checkbox-label">
+              <input type="checkbox" id="heartbeat-logging" checked>
+              <span>启用心跳日志</span>
+            </label>
+            <small class="form-help">记录心跳检查的详细日志</small>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">心跳状态</label>
+            <div class="heartbeat-status-display">
+              <div class="heartbeat-status-item">
+                <span class="status-label">当前状态:</span>
+                <span class="status-value" id="heartbeat-current-status">检查中...</span>
+              </div>
+              <div class="heartbeat-status-item">
+                <span class="status-label">最后检查:</span>
+                <span class="status-value" id="heartbeat-last-check">--</span>
+              </div>
+              <div class="heartbeat-status-item">
+                <span class="status-label">系统概况:</span>
+                <span class="status-value" id="heartbeat-failures">正常运行</span>
+              </div>
+            </div>
+            <button type="button" class="btn btn-secondary" id="manual-heartbeat-check-btn">
+              <span class="btn-icon">🔄</span>
+              手动检查
+            </button>
+          </div>
+        </div>
+
         <div class="form-actions">
           <button type="button" class="btn btn-secondary" id="cancel-btn">取消</button>
           <button type="button" class="btn btn-primary" id="save-settings-btn">保存设置</button>
@@ -1011,6 +1127,7 @@ class ScriptManager {
   setupSettingsModalEvents() {
     const cancelBtn = document.getElementById('cancel-btn');
     const saveBtn = document.getElementById('save-settings-btn');
+    const testTrayBtn = document.getElementById('test-tray-notification-btn');
 
     cancelBtn?.addEventListener('click', () => {
       this.hideModal();
@@ -1020,6 +1137,35 @@ class ScriptManager {
       this.saveSettings();
       this.hideModal();
     });
+
+    testTrayBtn?.addEventListener('click', async () => {
+      try {
+        const result = await window.electronAPI.testTrayNotification();
+        if (result.success) {
+          this.showNotification('托盘通知测试成功！请查看系统托盘区域', 'success');
+        } else {
+          this.showNotification('托盘通知测试失败: ' + result.error, 'error');
+        }
+      } catch (error) {
+        console.error('测试托盘通知失败:', error);
+        this.showNotification('测试托盘通知失败: ' + error.message, 'error');
+      }
+    });
+
+    // 心跳监控设置事件
+    const heartbeatEnabled = document.getElementById('heartbeat-enabled');
+    const manualCheckBtn = document.getElementById('manual-heartbeat-check-btn');
+
+    heartbeatEnabled?.addEventListener('change', () => {
+      this.updateHeartbeatSettingsVisibility();
+    });
+
+    manualCheckBtn?.addEventListener('click', async () => {
+      await this.triggerManualHeartbeatCheck();
+    });
+
+    // 初始化心跳状态显示
+    this.updateHeartbeatStatusDisplay();
   }
 
   async handleAddScript() {
@@ -1192,11 +1338,24 @@ class ScriptManager {
       const showNotifications = document.getElementById('show-notifications');
       const minimizeToTray = document.getElementById('minimize-to-tray');
 
+      // 心跳监控设置
+      const heartbeatEnabled = document.getElementById('heartbeat-enabled');
+      const heartbeatInterval = document.getElementById('heartbeat-interval');
+      const heartbeatFailureThreshold = document.getElementById('heartbeat-failure-threshold');
+      const heartbeatNotifications = document.getElementById('heartbeat-notifications');
+      const heartbeatLogging = document.getElementById('heartbeat-logging');
+
       const newSettings = {
         theme: themeSelect.value,
         autoRefresh: autoRefresh.checked,
         showNotifications: showNotifications.checked,
-        minimizeToTray: minimizeToTray.checked
+        minimizeToTray: minimizeToTray.checked,
+        // 心跳监控设置
+        heartbeatEnabled: heartbeatEnabled.checked,
+        heartbeatInterval: parseInt(heartbeatInterval.value),
+        heartbeatFailureThreshold: parseInt(heartbeatFailureThreshold.value),
+        heartbeatNotifications: heartbeatNotifications.checked,
+        heartbeatLogging: heartbeatLogging.checked
       };
 
       // 保存设置
@@ -1205,7 +1364,11 @@ class ScriptManager {
       if (result.success) {
         this.settings = result.settings;
         this.applySettings();
-    this.showNotification('设置已保存', 'success');
+
+        // 应用心跳监控配置
+        await this.applyHeartbeatSettings(newSettings);
+
+        this.showNotification('设置已保存', 'success');
       } else {
         throw new Error(result.error || '保存设置失败');
       }
@@ -1216,12 +1379,15 @@ class ScriptManager {
   }
 
   showModal() {
+    // 普通弹窗打开前恢复默认关闭行为，清理执行详情专用监听器
+    window.taskManager?.resetModalCloseHandler();
     if (this.elements.modalOverlay) {
       this.elements.modalOverlay.style.display = 'flex';
     }
   }
 
   hideModal() {
+    window.taskManager?.resetModalCloseHandler();
     if (this.elements.modalOverlay) {
       this.elements.modalOverlay.style.display = 'none';
     }
@@ -1336,6 +1502,167 @@ class ScriptManager {
         return `周${days[schedule.day]} ${schedule.time}`;
       default:
         return '定时任务';
+    }
+  }
+
+  /**
+   * 更新心跳设置的可见性
+   */
+  updateHeartbeatSettingsVisibility() {
+    const heartbeatEnabled = document.getElementById('heartbeat-enabled');
+    const settingsGroups = [
+      'heartbeat-settings',
+      'heartbeat-threshold-group',
+      'heartbeat-notifications-group',
+      'heartbeat-logging-group'
+    ];
+
+    if (heartbeatEnabled) {
+      const isEnabled = heartbeatEnabled.checked;
+      settingsGroups.forEach(groupId => {
+        const group = document.getElementById(groupId);
+        if (group) {
+          group.style.display = isEnabled ? 'block' : 'none';
+        }
+      });
+    }
+  }
+
+  /**
+   * 更新心跳状态显示
+   */
+  async updateHeartbeatStatusDisplay() {
+    try {
+      const result = await window.electronAPI.getHeartbeatStatus();
+
+      const statusElement = document.getElementById('heartbeat-current-status');
+      const lastCheckElement = document.getElementById('heartbeat-last-check');
+      const failuresElement = document.getElementById('heartbeat-failures');
+
+      if (result.success && result.status) {
+        const status = result.status;
+
+        // 停止后可能仍保留旧历史，设置页应以运行状态为准
+        if (!status.isRunning) {
+          if (statusElement) {
+            statusElement.textContent = '未启动';
+            statusElement.className = 'status-value status-disabled';
+            statusElement.title = '心跳监控未启动';
+          }
+          if (lastCheckElement) {
+            lastCheckElement.textContent = '--';
+          }
+          if (failuresElement) {
+            failuresElement.textContent = '监控已关闭';
+            failuresElement.className = 'status-value status-disabled';
+          }
+          return;
+        }
+
+        // 获取最近的健康检查结果来判断真实状态
+        let isHealthy = true;
+        let healthDetails = '系统状态正常';
+
+        if (status.recentHealth && status.recentHealth.length > 0) {
+          const latestHealth = status.recentHealth[0];
+          isHealthy = latestHealth.healthy;
+
+          if (!isHealthy && latestHealth.issues && latestHealth.issues.length > 0) {
+            const issueCount = latestHealth.issues.length;
+            const firstIssue = latestHealth.issues[0];
+            healthDetails = issueCount > 1 ? `发现${issueCount}个问题：${firstIssue}等` : firstIssue;
+          }
+        } else {
+          // 如果没有健康历史记录，根据失败次数判断
+          isHealthy = status.consecutiveFailures === 0;
+          if (!isHealthy) {
+            healthDetails = `连续失败${status.consecutiveFailures}次`;
+          }
+        }
+
+        if (statusElement) {
+          statusElement.textContent = isHealthy ? '健康' : '异常';
+          statusElement.className = `status-value ${isHealthy ? 'status-healthy' : 'status-error'}`;
+          statusElement.title = healthDetails; // 鼠标悬停显示详细信息
+        }
+
+        if (lastCheckElement) {
+          const lastCheck = status.lastHeartbeat ? new Date(status.lastHeartbeat).toLocaleString() : '--';
+          lastCheckElement.textContent = lastCheck;
+        }
+
+        if (failuresElement) {
+          // 显示系统概况：基于最新健康检查的问题数量
+          let issueCount = 0;
+          let conceptText = '正常运行';
+
+          if (status.recentHealth && status.recentHealth.length > 0) {
+            const latestHealth = status.recentHealth[0];
+            if (!latestHealth.healthy && latestHealth.issues) {
+              issueCount = latestHealth.issues.length;
+              conceptText = issueCount > 0 ? `${issueCount}项异常` : '正常运行';
+            }
+          } else if (status.consecutiveFailures > 0) {
+            // 降级显示：如果没有健康历史记录，基于失败次数显示
+            conceptText = '检测异常';
+          }
+
+          failuresElement.textContent = conceptText;
+          failuresElement.className = `status-value ${issueCount > 0 || status.consecutiveFailures > 0 ? 'status-warning' : ''}`;
+        }
+      } else {
+        if (statusElement) {
+          statusElement.textContent = '未启动';
+          statusElement.className = 'status-value status-disabled';
+        }
+        if (lastCheckElement) lastCheckElement.textContent = '--';
+        if (failuresElement) failuresElement.textContent = '--';
+      }
+    } catch (error) {
+      console.error('更新心跳状态显示失败:', error);
+    }
+  }
+
+
+
+  /**
+   * 应用心跳监控设置
+   */
+  async applyHeartbeatSettings(settings) {
+    try {
+      // 构建心跳监控配置
+      const heartbeatConfig = {
+        heartbeatEnabled: settings.heartbeatEnabled,
+        heartbeatInterval: settings.heartbeatInterval,
+        heartbeatFailureThreshold: settings.heartbeatFailureThreshold,
+        heartbeatNotifications: settings.heartbeatNotifications,
+        heartbeatLogging: settings.heartbeatLogging
+      };
+
+      // 发送配置更新请求
+      const result = await window.electronAPI.updateHeartbeatConfig(heartbeatConfig);
+
+      if (result.success) {
+        console.log('心跳监控配置已更新:', heartbeatConfig);
+
+        // 更新心跳状态显示
+        setTimeout(() => {
+          this.updateHeartbeatStatusDisplay();
+        }, 500); // 稍微延迟以确保配置已应用
+
+        // 重新设置状态栏刷新频率，与新的心跳检查频率保持一致
+        setTimeout(async () => {
+          await this.setupHeartbeatStatusRefresh();
+          console.log(`状态栏刷新频率已同步更新为: ${heartbeatConfig.heartbeatInterval}ms`);
+        }, 1000); // 稍微延迟以确保后端配置已完全应用
+
+      } else {
+        console.error('更新心跳监控配置失败:', result.error);
+        this.showNotification('更新心跳监控配置失败: ' + result.error, 'warning');
+      }
+    } catch (error) {
+      console.error('应用心跳监控设置失败:', error);
+      this.showNotification('应用心跳监控设置失败: ' + error.message, 'error');
     }
   }
 
@@ -1475,6 +1802,253 @@ class ScriptManager {
     } catch (error) {
       console.error('导入脚本失败:', error);
       this.showNotification('导入脚本失败: ' + error.message, 'error');
+    }
+  }
+
+  /**
+   * 初始化心跳状态管理
+   */
+  async initializeHeartbeatStatus() {
+    // 初始化心跳状态
+    this.heartbeatStatus = {
+      isHealthy: true,
+      lastCheck: null,
+      consecutiveFailures: 0,
+      failureThreshold: 3
+    };
+
+    // 立即更新一次心跳状态
+    this.updateHeartbeatStatus();
+
+    // 动态设置刷新间隔，与心跳检查频率保持一致
+    await this.setupHeartbeatStatusRefresh();
+  }
+
+  /**
+   * 设置心跳状态刷新定时器
+   */
+  async setupHeartbeatStatusRefresh() {
+    try {
+      // 清除现有的定时器
+      if (this.heartbeatRefreshInterval) {
+        clearInterval(this.heartbeatRefreshInterval);
+      }
+
+      // 获取当前心跳监控配置
+      const result = await window.electronAPI.getHeartbeatStatus();
+      let refreshInterval = 30000; // 默认30秒
+
+      if (result.success && result.status) {
+        // 使用心跳监控的间隔作为状态栏刷新间隔
+        refreshInterval = result.status.interval || 10000; // 默认10秒
+      }
+
+      console.log(`设置状态栏刷新间隔: ${refreshInterval}ms (${refreshInterval/1000}秒)`);
+
+      // 设置新的定时刷新
+      this.heartbeatRefreshInterval = setInterval(() => {
+        this.updateHeartbeatStatus();
+      }, refreshInterval);
+
+    } catch (error) {
+      console.error('设置心跳状态刷新失败:', error);
+      // 降级到默认30秒刷新
+      this.heartbeatRefreshInterval = setInterval(() => {
+        this.updateHeartbeatStatus();
+      }, 30000);
+    }
+  }
+
+  /**
+   * 更新心跳状态显示
+   */
+  async updateHeartbeatStatus() {
+    try {
+      const result = await window.electronAPI.getHeartbeatStatus();
+
+      if (result.success && result.status) {
+        const status = result.status;
+
+        // 已停止的监控可能仍带有旧历史，不能继续显示为正常或警告
+        if (!status.isRunning) {
+          this.renderHeartbeatStatusError();
+          return;
+        }
+
+        // 使用与设置界面一致的判断逻辑：优先基于真实健康检查结果
+        let isHealthy = true;
+
+        if (status.recentHealth && status.recentHealth.length > 0) {
+          const latestHealth = status.recentHealth[0];
+          isHealthy = latestHealth.healthy;
+        } else {
+          // 降级到基于失败次数判断（兼容性）
+          isHealthy = status.consecutiveFailures === 0;
+        }
+
+        this.heartbeatStatus.isHealthy = isHealthy;
+        this.heartbeatStatus.lastCheck = status.lastHeartbeat;
+        this.heartbeatStatus.consecutiveFailures = status.consecutiveFailures;
+        this.heartbeatStatus.failureThreshold =
+          Number.isFinite(status.failureThreshold) && status.failureThreshold > 0
+            ? status.failureThreshold
+            : 3;
+
+        // 更新UI显示
+        this.renderHeartbeatStatus();
+      } else {
+        // 心跳监控未启动或获取失败
+        this.renderHeartbeatStatusError();
+      }
+    } catch (error) {
+      console.error('获取心跳状态失败:', error);
+      this.renderHeartbeatStatusError();
+    }
+  }
+
+  /**
+   * 渲染心跳状态UI
+   */
+  renderHeartbeatStatus() {
+    if (!this.elements.heartbeatIcon || !this.elements.heartbeatText || !this.elements.heartbeatTime) {
+      return;
+    }
+
+    const { isHealthy, lastCheck, consecutiveFailures, failureThreshold = 3 } = this.heartbeatStatus;
+
+    // 设置状态图标和文本
+    if (isHealthy) {
+      this.elements.heartbeatIcon.textContent = '💚';
+      this.elements.heartbeatText.textContent = '心跳正常';
+      this.elements.heartbeatStatus.className = 'status-item heartbeat-status healthy';
+    } else if (consecutiveFailures < failureThreshold) {
+      this.elements.heartbeatIcon.textContent = '💛';
+      this.elements.heartbeatText.textContent = '心跳警告';
+      this.elements.heartbeatStatus.className = 'status-item heartbeat-status warning';
+    } else {
+      this.elements.heartbeatIcon.textContent = '❤️';
+      this.elements.heartbeatText.textContent = '心跳异常';
+      this.elements.heartbeatStatus.className = 'status-item heartbeat-status error';
+    }
+
+    // 设置最后检查时间
+    if (lastCheck) {
+      const checkTime = new Date(lastCheck);
+      const timeString = checkTime.toLocaleTimeString('zh-CN', {
+        hour12: false,
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+      this.elements.heartbeatTime.textContent = timeString;
+    } else {
+      this.elements.heartbeatTime.textContent = '--:--';
+    }
+  }
+
+  /**
+   * 渲染心跳状态错误
+   */
+  renderHeartbeatStatusError() {
+    if (!this.elements.heartbeatIcon || !this.elements.heartbeatText || !this.elements.heartbeatTime) {
+      return;
+    }
+
+    this.elements.heartbeatIcon.textContent = '⚫';
+    this.elements.heartbeatText.textContent = '心跳未启动';
+    this.elements.heartbeatTime.textContent = '--:--';
+    this.elements.heartbeatStatus.className = 'status-item heartbeat-status disabled';
+  }
+
+  /**
+   * 手动触发心跳检查
+   */
+  async triggerManualHeartbeatCheck() {
+    // 检查是否在设置界面中调用，如果是则更新按钮状态
+    const manualCheckBtn = document.getElementById('manual-heartbeat-check-btn');
+    const originalText = manualCheckBtn?.innerHTML;
+    const isFromSettingsModal = !!manualCheckBtn;
+
+    try {
+      // 如果是从设置界面调用，更新按钮状态
+      if (isFromSettingsModal && manualCheckBtn) {
+        manualCheckBtn.disabled = true;
+        manualCheckBtn.innerHTML = '<span class="btn-icon">⏳</span>检查中...';
+      } else {
+        // 如果是从状态栏调用，显示通知
+        this.showNotification('正在执行心跳检查...', 'info');
+      }
+
+      const result = await window.electronAPI.triggerHeartbeatCheck();
+
+      if (result.success && result.result) {
+        const healthCheck = result.result;
+
+        // 显示真实的检查结果，不依赖于consecutiveFailures计数器
+        if (healthCheck.healthy) {
+          this.showNotification('✅ 心跳检查完成：系统状态正常', 'success');
+
+          // 在设置界面显示详细的健康状态
+          if (isFromSettingsModal) {
+            this.updateManualCheckResult('健康', 'success', '所有组件运行正常');
+          }
+        } else {
+          // 显示具体的问题信息
+          const issueCount = healthCheck.issues.length;
+
+          this.showNotification(`⚠️ 心跳检查完成：发现 ${issueCount} 个问题`, 'warning');
+
+          // 在设置界面显示详细的问题信息
+          if (isFromSettingsModal) {
+            const issuesSummary = healthCheck.issues.slice(0, 3).join('; ');
+            const displayText = issueCount > 3 ? `${issuesSummary}... (共${issueCount}个问题)` : issuesSummary;
+            this.updateManualCheckResult('异常', 'error', displayText);
+          }
+        }
+
+        // 更新状态显示（但不依赖于consecutiveFailures）
+        await this.updateHeartbeatStatus();
+        if (isFromSettingsModal) {
+          // 延迟更新设置界面状态，确保最新的检查结果已被记录
+          setTimeout(async () => {
+            await this.updateHeartbeatStatusDisplay();
+          }, 200);
+        }
+
+      } else {
+        this.showNotification('心跳检查失败: ' + (result.error || '未知错误'), 'error');
+
+        if (isFromSettingsModal) {
+          this.updateManualCheckResult('检查失败', 'error', result.error || '未知错误');
+        }
+      }
+    } catch (error) {
+      console.error('手动心跳检查失败:', error);
+      this.showNotification('心跳检查失败: ' + error.message, 'error');
+
+      if (isFromSettingsModal) {
+        this.updateManualCheckResult('检查失败', 'error', error.message);
+      }
+    } finally {
+      // 恢复按钮状态
+      if (isFromSettingsModal && manualCheckBtn) {
+        manualCheckBtn.disabled = false;
+        manualCheckBtn.innerHTML = originalText;
+      }
+    }
+  }
+
+  /**
+   * 更新手动检查结果显示
+   * @param {string} status - 状态文本
+   * @param {string} type - 状态类型 (success, error, warning)
+   * @param {string} details - 详细信息
+   */
+  updateManualCheckResult(status, type, details) {
+    const statusElement = document.getElementById('heartbeat-current-status');
+    if (statusElement) {
+      statusElement.textContent = status;
+      statusElement.className = `status-value ${type}`;
+      statusElement.title = details; // 鼠标悬停显示详细信息
     }
   }
 

@@ -36,6 +36,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   saveSettings: (settings) => ipcRenderer.invoke('save-settings', settings),
   getSetting: (key) => ipcRenderer.invoke('get-setting', key),
 
+  // 心跳监控API
+  getHeartbeatStatus: () => ipcRenderer.invoke('get-heartbeat-status'),
+  triggerHeartbeatCheck: () => ipcRenderer.invoke('trigger-heartbeat-check'),
+  getHeartbeatHistory: (limit) => ipcRenderer.invoke('get-heartbeat-history', limit),
+  simulateHeartbeatFailure: (type) => ipcRenderer.invoke('simulate-heartbeat-failure', type),
+  resetHeartbeatSimulation: (type) => ipcRenderer.invoke('reset-heartbeat-simulation', type),
+  updateHeartbeatConfig: (config) => ipcRenderer.invoke('update-heartbeat-config', config),
+  testTrayNotification: () => ipcRenderer.invoke('test-tray-notification'),
+
   // 工具函数
   platform: process.platform,
   version: process.versions.electron,

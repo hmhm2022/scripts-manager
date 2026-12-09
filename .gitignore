@@ -121,3 +121,10 @@ macOS_compatibility_analysis.md
 # Additional ignored files
 .cursorignore
 example_scripts/test_warning.py
+
+# Local AI tool configuration and documents
+.serena/
+AGENTS.md
+CLAUDE.md
+docs/
+test/

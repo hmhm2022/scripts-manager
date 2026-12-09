@@ -2,29 +2,34 @@ const fs = require('fs').promises;
 const path = require('path');
 const { app } = require('electron');
 const os = require('os');
+const HeartbeatMonitor = require('./heartbeat-monitor');
 
 /**
  * 轻量级定时任务调度器
  * 专为个人脚本启动器设计，提供简单实用的定时功能
  */
 class TaskScheduler {
-  constructor(scriptExecutor, scriptManager) {
+  constructor(scriptExecutor, scriptManager, tray = null) {
     this.scriptExecutor = scriptExecutor;
     this.scriptManager = scriptManager;
     this.tasks = new Map(); // 存储任务配置
     this.timers = new Map(); // 存储定时器
+    this.tray = tray; // 托盘引用
 
     // 在便携版中使用用户目录存储数据
     const userDataPath = app.getPath('userData') || path.join(os.homedir(), '.script-manager');
     this.dataFile = path.join(userDataPath, 'tasks.json');
     this.isRunning = false;
 
+    // 初始化心跳监控器（但不立即启动）
+    this.heartbeatMonitor = new HeartbeatMonitor(this, tray);
+
     this.init();
   }
 
   async init() {
     await this.loadTasks();
-    this.startScheduler();
+    await this.startScheduler();
   }
 
   /**
@@ -42,6 +47,10 @@ class TaskScheduler {
         const tasks = JSON.parse(data);
 
         tasks.forEach(task => {
+          // 为现有任务添加 lastResult 字段兼容性
+          if (!task.hasOwnProperty('lastResult')) {
+            task.lastResult = null;
+          }
           this.tasks.set(task.id, task);
         });
 
@@ -76,7 +85,7 @@ class TaskScheduler {
   /**
    * 启动调度器
    */
-  startScheduler() {
+  async startScheduler() {
     if (this.isRunning) return;
 
     this.isRunning = true;
@@ -88,12 +97,49 @@ class TaskScheduler {
         this.scheduleTask(task);
       }
     });
+
+    // 检查设置并启动心跳监控
+    await this.initializeHeartbeatMonitor();
+  }
+
+  /**
+   * 初始化心跳监控器
+   */
+  async initializeHeartbeatMonitor() {
+    try {
+      // 获取设置管理器
+      const SettingsManager = require('./settings-manager');
+      const settingsManager = new SettingsManager();
+      const settingsResult = await settingsManager.loadSettings();
+
+      if (!settingsResult.success) {
+        console.error('TaskScheduler: 读取心跳监控设置失败');
+        return;
+      }
+
+      // 启动前应用完整配置，确保首次检查使用用户保存的值
+      const settings = settingsResult.settings;
+      if (!this.heartbeatMonitor.updateConfig(settings)) {
+        console.error('TaskScheduler: 应用心跳监控设置失败');
+        return;
+      }
+
+      if (settings.heartbeatEnabled) {
+        // 启动心跳监控
+        await this.heartbeatMonitor.start();
+        console.log('TaskScheduler: 心跳监控已启动');
+      } else {
+        console.log('TaskScheduler: 心跳监控已禁用，跳过启动');
+      }
+    } catch (error) {
+      console.error('TaskScheduler: 初始化心跳监控失败:', error);
+    }
   }
 
   /**
    * 停止调度器
    */
-  stopScheduler() {
+  async stopScheduler() {
     this.isRunning = false;
 
     // 清除所有定时器
@@ -101,6 +147,14 @@ class TaskScheduler {
       clearTimeout(timer);
     });
     this.timers.clear();
+
+    // 停止心跳监控
+    try {
+      await this.heartbeatMonitor.stop();
+      console.log('TaskScheduler: 心跳监控已停止');
+    } catch (error) {
+      console.error('TaskScheduler: 停止心跳监控失败:', error);
+    }
 
     console.log('TaskScheduler: 调度器已停止');
   }
@@ -135,7 +189,8 @@ class TaskScheduler {
         createdAt: new Date().toISOString(),
         lastRun: null,
         nextRun: this.calculateNextRun(taskData.schedule),
-        runCount: 0
+        runCount: 0,
+        lastResult: null // 添加执行结果字段
       };
 
       this.tasks.set(task.id, task);
@@ -318,6 +373,8 @@ class TaskScheduler {
    * 执行任务
    */
   async executeTask(task) {
+    const startTime = new Date();
+
     try {
       console.log(`TaskScheduler: 开始执行任务 ${task.name}`);
 
@@ -328,32 +385,62 @@ class TaskScheduler {
       }
 
       // 更新任务状态
-      task.lastRun = new Date().toISOString();
+      task.lastRun = startTime.toISOString();
       task.runCount++;
       task.nextRun = this.calculateNextRun(task.schedule);
-
-      await this.saveTasks();
 
       // 执行脚本 - 使用原始脚本数据，不修改name避免Windows命令问题
       const result = await this.scriptExecutor.launchScript(task.scriptId, scriptData);
 
-      console.log(`TaskScheduler: 任务 ${task.name} 执行完成:`, result.success ? '成功' : '失败');
+      // 计算执行持续时间
+      const endTime = new Date();
+      const duration = endTime.getTime() - startTime.getTime();
 
-      // 重新调度下次执行
-      if (task.enabled && this.isRunning) {
-        this.scheduleTask(task);
+      // 保存执行结果
+      task.lastResult = {
+        success: result.success,
+        message: result.success ? (result.message || '执行成功') : (result.error || '执行失败'),
+        timestamp: endTime.toISOString(),
+        duration: duration
+      };
+
+      try {
+        await this.saveTasks();
+      } catch (saveError) {
+        // 结果写盘失败不能改变脚本的实际执行结果
+        console.error(`TaskScheduler: 保存任务 ${task.name} 执行结果失败:`, saveError);
       }
+
+      console.log(`TaskScheduler: 任务 ${task.name} 执行完成:`, result.success ? '成功' : '失败');
 
       return result;
     } catch (error) {
       console.error(`TaskScheduler: 执行任务 ${task.name} 失败:`, error);
 
-      // 即使执行失败也要重新调度
-      if (task.enabled && this.isRunning) {
-        this.scheduleTask(task);
+      // 计算执行持续时间
+      const endTime = new Date();
+      const duration = endTime.getTime() - startTime.getTime();
+
+      // 保存执行失败结果
+      task.lastResult = {
+        success: false,
+        message: error.message || '执行异常',
+        timestamp: endTime.toISOString(),
+        duration: duration
+      };
+
+      try {
+        await this.saveTasks();
+      } catch (saveError) {
+        console.error(`TaskScheduler: 保存任务 ${task.name} 失败结果失败:`, saveError);
       }
 
       return { success: false, error: error.message };
+    } finally {
+      // 无论脚本执行或结果保存是否成功，都只重新调度一次
+      if (task.enabled && this.isRunning) {
+        this.scheduleTask(task);
+      }
     }
   }
 
@@ -455,6 +542,137 @@ class TaskScheduler {
       activeTasks: Array.from(this.tasks.values()).filter(t => t.enabled).length,
       scheduledTasks: this.timers.size
     };
+  }
+
+  /**
+   * 重启调度器（用于心跳监控恢复）
+   */
+  async restart() {
+    console.log('TaskScheduler: 开始重启调度器');
+    await this.stopScheduler();
+
+    // 等待一小段时间确保完全停止
+    await new Promise(resolve => setTimeout(resolve, 1000));
+
+    await this.startScheduler();
+    console.log('TaskScheduler: 调度器重启完成');
+  }
+
+  /**
+   * 获取所有任务（用于心跳监控）
+   */
+  async getAllTasks() {
+    return Array.from(this.tasks.values());
+  }
+
+  /**
+   * 获取所有脚本（用于心跳监控）
+   */
+  async getAllScripts() {
+    try {
+      if (this.scriptManager && this.scriptManager.getScripts) {
+        return await this.scriptManager.getScripts();
+      }
+
+      // 如果没有scriptManager，直接从文件读取
+      const userDataPath = app.getPath('userData') || path.join(os.homedir(), '.script-manager');
+      const scriptsFile = path.join(userDataPath, 'scripts.json');
+      const data = await fs.readFile(scriptsFile, 'utf8');
+      const scripts = JSON.parse(data);
+
+      return scripts || [];
+    } catch (error) {
+      console.error('获取所有脚本失败:', error);
+      return [];
+    }
+  }
+
+  /**
+   * 获取心跳监控状态
+   */
+  getHeartbeatStatus() {
+    return this.heartbeatMonitor ? this.heartbeatMonitor.getStatus() : null;
+  }
+
+  /**
+   * 手动触发心跳检查
+   */
+  async triggerHeartbeatCheck() {
+    if (this.heartbeatMonitor) {
+      return await this.heartbeatMonitor.triggerManualCheck();
+    }
+    return null;
+  }
+
+  /**
+   * 获取心跳历史
+   */
+  getHeartbeatHistory(limit = 20) {
+    return this.heartbeatMonitor ? this.heartbeatMonitor.getHealthHistory(limit) : [];
+  }
+
+  /**
+   * 设置托盘引用
+   */
+  setTray(tray) {
+    this.tray = tray;
+    if (this.heartbeatMonitor) {
+      this.heartbeatMonitor.setTray(tray);
+    }
+  }
+
+  /**
+   * 模拟故障（用于测试）
+   */
+  simulateFailure(type) {
+    if (this.heartbeatMonitor) {
+      this.heartbeatMonitor.simulateFailure(type);
+    }
+  }
+
+  /**
+   * 重置模拟故障
+   */
+  resetSimulation(type = null) {
+    if (this.heartbeatMonitor) {
+      this.heartbeatMonitor.resetSimulation(type);
+    }
+  }
+
+  /**
+   * 更新心跳监控配置
+   */
+  async updateHeartbeatConfig(config) {
+    try {
+      if (!this.heartbeatMonitor) {
+        console.error('TaskScheduler: 心跳监控器未初始化');
+        return false;
+      }
+
+      // 关闭时先停止，避免间隔变化触发的重启把监控再次打开
+      const isCurrentlyRunning = this.heartbeatMonitor.isRunning;
+      if (typeof config.heartbeatEnabled === 'boolean') {
+        if (!config.heartbeatEnabled && isCurrentlyRunning) {
+          await this.heartbeatMonitor.stop();
+          console.log('TaskScheduler: 心跳监控已禁用');
+        }
+      }
+
+      // 启用前应用其他配置，首次检查才不会使用默认值
+      if (!this.heartbeatMonitor.updateConfig(config)) {
+        return false;
+      }
+
+      if (config.heartbeatEnabled && !isCurrentlyRunning) {
+        await this.heartbeatMonitor.start();
+        console.log('TaskScheduler: 心跳监控已启用');
+      }
+
+      return true;
+    } catch (error) {
+      console.error('TaskScheduler: 更新心跳监控配置失败:', error);
+      return false;
+    }
   }
 }
 

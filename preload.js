@@ -1,5 +1,8 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+// 主进程在开发模式下通过 additionalArguments 传入该标记
+const isDevMode = process.argv.includes('--dev-mode');
+
 // 暴露安全的API给渲染进程
 contextBridge.exposeInMainWorld('electronAPI', {
   // 脚本管理API
@@ -45,8 +48,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   updateHeartbeatConfig: (config) => ipcRenderer.invoke('update-heartbeat-config', config),
   testTrayNotification: () => ipcRenderer.invoke('test-tray-notification'),
 
+  // 开发模式专用（主进程仅在 --dev 时注册对应 handler）
+  isDev: isDevMode,
+  openTestConsole: () => ipcRenderer.invoke('open-test-console'),
+  testSystemNotification: () => ipcRenderer.invoke('test-system-notification'),
+  checkNotificationPermission: () => ipcRenderer.invoke('check-notification-permission'),
+
   // 工具函数
   platform: process.platform,
   version: process.versions.electron,
+  getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   openExternal: (url) => ipcRenderer.invoke('open-external', url)
 });

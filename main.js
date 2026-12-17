@@ -93,6 +93,9 @@ const FileManager = require('./app/main/file-manager');
 const TaskScheduler = require('./app/main/task-scheduler');
 const SettingsManager = require('./app/main/settings-manager');
 
+// 开发模式：仅未打包且显式带 --dev 时生效，避免正式安装包启用测试钩子与控制台
+const IS_DEV_MODE = !app.isPackaged && process.argv.includes('--dev');
+
 class ScriptManagerApp {
   constructor() {
     // 检查单实例锁定
@@ -108,6 +111,7 @@ class ScriptManagerApp {
     appLog.info('Scripts Manager 启动，日志系统已初始化');
 
     this.mainWindow = null;
+    this.testConsoleWindow = null;
     this.tray = null;
     this.scriptManager = new ScriptManager();
     this.scriptExecutor = new ScriptExecutor();
@@ -210,7 +214,9 @@ class ScriptManagerApp {
         backgroundThrottling: false,
         offscreen: false,
         sandbox: false,
-        spellcheck: false
+        spellcheck: false,
+        // 让 preload 能判断当前是否为开发模式（用于显示测试控制台入口）
+        additionalArguments: IS_DEV_MODE ? ['--dev-mode'] : []
       },
       title: '脚本管理器',
       show: false, // 先隐藏，加载完成后显示
@@ -232,7 +238,7 @@ class ScriptManagerApp {
     });
 
     // 开发模式下打开开发者工具
-    if (process.argv.includes('--dev')) {
+    if (IS_DEV_MODE) {
       this.mainWindow.webContents.openDevTools();
     }
 
@@ -256,6 +262,9 @@ class ScriptManagerApp {
   }
 
   setupIPC() {
+    // 应用版本（由 electron-builder 注入 package.json 版本，界面动态读取）
+    ipcMain.handle('get-app-version', () => app.getVersion());
+
     // 脚本管理相关IPC
     ipcMain.handle('load-scripts', async () => {
       try {
@@ -553,32 +562,34 @@ class ScriptManagerApp {
       }
     });
 
-    // 心跳监控测试相关IPC
-    ipcMain.handle('simulate-heartbeat-failure', async (event, type) => {
-      try {
-        if (!this.taskScheduler) {
-          return { success: false, error: 'TaskScheduler未初始化' };
+    // 故障模拟属于测试钩子，仅在开发模式注册
+    if (IS_DEV_MODE) {
+      ipcMain.handle('simulate-heartbeat-failure', async (event, type) => {
+        try {
+          if (!this.taskScheduler) {
+            return { success: false, error: 'TaskScheduler未初始化' };
+          }
+          this.taskScheduler.simulateFailure(type);
+          return { success: true, message: `已启用${type}故障模拟` };
+        } catch (error) {
+          console.error('模拟心跳故障失败:', error);
+          return { success: false, error: error.message };
         }
-        this.taskScheduler.simulateFailure(type);
-        return { success: true, message: `已启用${type}故障模拟` };
-      } catch (error) {
-        console.error('模拟心跳故障失败:', error);
-        return { success: false, error: error.message };
-      }
-    });
+      });
 
-    ipcMain.handle('reset-heartbeat-simulation', async (event, type = null) => {
-      try {
-        if (!this.taskScheduler) {
-          return { success: false, error: 'TaskScheduler未初始化' };
+      ipcMain.handle('reset-heartbeat-simulation', async (event, type = null) => {
+        try {
+          if (!this.taskScheduler) {
+            return { success: false, error: 'TaskScheduler未初始化' };
+          }
+          this.taskScheduler.resetSimulation(type);
+          return { success: true, message: type ? `已重置${type}故障模拟` : '已重置所有故障模拟' };
+        } catch (error) {
+          console.error('重置心跳模拟失败:', error);
+          return { success: false, error: error.message };
         }
-        this.taskScheduler.resetSimulation(type);
-        return { success: true, message: type ? `已重置${type}故障模拟` : '已重置所有故障模拟' };
-      } catch (error) {
-        console.error('重置心跳模拟失败:', error);
-        return { success: false, error: error.message };
-      }
-    });
+      });
+    }
 
     ipcMain.handle('update-heartbeat-config', async (event, config) => {
       try {
@@ -613,6 +624,133 @@ class ScriptManagerApp {
         console.error('测试托盘通知失败:', error);
         return { success: false, error: error.message };
       }
+    });
+
+    // 开发模式专用IPC：测试控制台
+    if (IS_DEV_MODE) {
+      ipcMain.handle('open-test-console', async () => {
+        try {
+          this.createTestConsoleWindow();
+          return { success: true };
+        } catch (error) {
+          console.error('打开测试控制台失败:', error);
+          return { success: false, error: error.message };
+        }
+      });
+
+      ipcMain.handle('test-system-notification', async () => {
+        try {
+          const { Notification } = require('electron');
+          const supported = Notification.isSupported();
+          const baseInfo = {
+            supported,
+            permission: 'unknown',
+            platform: process.platform,
+            electronVersion: process.versions.electron
+          };
+
+          if (!supported) {
+            return { success: false, error: '系统不支持通知功能', ...baseInfo };
+          }
+
+          const notificationManager = this.taskScheduler?.heartbeatMonitor?.notificationManager;
+          if (!notificationManager) {
+            return { success: false, error: 'NotificationManager未初始化', ...baseInfo };
+          }
+
+          const result = await notificationManager.sendSystemNotification({
+            type: 'test',
+            level: 'INFO',
+            title: '🧪 通知测试',
+            body: '这是一个测试通知，如果您看到这条消息，说明系统通知功能正常工作！',
+            timestamp: new Date().toISOString()
+          });
+
+          return { success: result, ...baseInfo };
+        } catch (error) {
+          console.error('测试系统通知失败:', error);
+          return { success: false, error: error.message };
+        }
+      });
+
+      ipcMain.handle('check-notification-permission', async () => {
+        try {
+          const { Notification } = require('electron');
+          const supported = Notification.isSupported();
+          let permission = 'unknown';
+
+          // 部分平台提供权限查询接口
+          if (typeof Notification.requestPermission === 'function') {
+            permission = await Notification.requestPermission();
+          }
+
+          return {
+            success: true,
+            supported,
+            permission,
+            platform: process.platform,
+            electronVersion: process.versions.electron,
+            nodeVersion: process.versions.node
+          };
+        } catch (error) {
+          console.error('检查通知权限失败:', error);
+          return { success: false, error: error.message };
+        }
+      });
+    }
+  }
+
+  /**
+   * 创建测试控制台窗口（仅开发模式）
+   */
+  createTestConsoleWindow() {
+    if (!IS_DEV_MODE) {
+      return;
+    }
+
+    // 如果测试控制台窗口已存在，直接显示
+    if (this.testConsoleWindow && !this.testConsoleWindow.isDestroyed()) {
+      this.testConsoleWindow.show();
+      this.testConsoleWindow.focus();
+      return;
+    }
+
+    this.testConsoleWindow = new BrowserWindow({
+      width: 900,
+      height: 700,
+      minWidth: 600,
+      minHeight: 500,
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true,
+        preload: path.join(__dirname, 'preload.js'),
+        webSecurity: true,
+        enableRemoteModule: false,
+        allowRunningInsecureContent: false,
+        experimentalFeatures: false,
+        backgroundThrottling: false,
+        offscreen: false,
+        sandbox: false,
+        spellcheck: false
+      },
+      title: '心跳监控测试控制台',
+      show: false,
+      autoHideMenuBar: true,
+      icon: path.join(__dirname, 'assets/icon.png'),
+      frame: true,
+      resizable: true,
+      parent: this.mainWindow || undefined,
+      modal: false
+    });
+
+    this.testConsoleWindow.loadFile('app/renderer/test-console.html');
+
+    this.testConsoleWindow.once('ready-to-show', () => {
+      this.testConsoleWindow.show();
+    });
+
+    this.testConsoleWindow.on('closed', () => {
+      this.testConsoleWindow = null;
     });
   }
 

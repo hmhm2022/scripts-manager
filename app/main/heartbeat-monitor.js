@@ -60,6 +60,11 @@ class HeartbeatMonitor {
             // 立即执行一次心跳检查
             await this.performHeartbeat();
 
+            // 首次检查期间若已被停止，则不再安排后续检查
+            if (!this.isRunning) {
+                return;
+            }
+
             // 上一次检查完成后再安排下一次，避免慢检查重叠执行
             this.scheduleNextHeartbeat();
 
@@ -67,7 +72,7 @@ class HeartbeatMonitor {
 
         } catch (error) {
             this.logger.error('HeartbeatMonitor: 启动心跳监控失败', error.message);
-            this.isRunning = false;
+            await this.stop();
         }
     }
 
@@ -75,19 +80,17 @@ class HeartbeatMonitor {
      * 停止心跳监控
      */
     async stop() {
-        if (!this.isRunning) {
-            return;
-        }
-
-        this.logger.info('HeartbeatMonitor: 停止心跳监控系统');
-
-        this.isRunning = false;
-        if (this.intervalId) {
+        const wasRunning = this.isRunning;
+        if (this.intervalId !== null && this.intervalId !== undefined) {
             clearTimeout(this.intervalId);
             this.intervalId = null;
         }
+        this.isRunning = false;
 
-        this.logger.info('HeartbeatMonitor: 心跳监控已停止');
+        if (wasRunning) {
+            this.logger.info('HeartbeatMonitor: 停止心跳监控系统');
+            this.logger.info('HeartbeatMonitor: 心跳监控已停止');
+        }
     }
 
     /**
@@ -163,6 +166,11 @@ class HeartbeatMonitor {
 
             // 执行系统健康检查
             const healthCheck = await this.checkSystemHealth();
+
+            // 检查期间监控被停止，丢弃本次结果，不再告警、恢复或续排
+            if (!this.isRunning) {
+                return false;
+            }
 
             // 记录检查结果
             this.recordHealthCheck(healthCheck);
@@ -291,7 +299,7 @@ class HeartbeatMonitor {
             if (this.simulatedFailures.has('script-missing')) {
                 return {
                     healthy: false,
-                    issues: ['模拟脚本文件丢失'],
+                    issues: ['任务 模拟任务: 脚本文件不存在 C:/mock/missing.py'],
                     totalTasks: 1,
                     enabledTasks: 1,
                     healthyTasks: 0
@@ -595,24 +603,8 @@ class HeartbeatMonitor {
         try {
             // 根据问题类型发送不同的通知
             for (const issue of healthCheck.issues) {
-                if (issue.includes('调度器')) {
-                    await this.notificationManager.sendNotification('scheduler_failure');
-                } else if (issue.includes('脚本文件')) {
-                    await this.notificationManager.sendNotification('script_missing', {
-                        scriptPath: issue.split(':')[1]?.trim() || '未知路径'
-                    });
-                } else if (issue.includes('环境')) {
-                    const envMatch = issue.match(/(\w+)环境/);
-                    const environment = envMatch ? envMatch[1] : '未知环境';
-                    await this.notificationManager.sendNotification('environment_failure', {
-                        environment: environment
-                    });
-                } else {
-                    await this.notificationManager.sendNotification('heartbeat_failure', {
-                        count: this.consecutiveFailures,
-                        details: issue
-                    });
-                }
+                const notification = this.classifyIssueNotification(issue);
+                await this.notificationManager.sendNotification(notification.type, notification.data);
             }
         } catch (error) {
             await this.logger.error('HeartbeatMonitor', '发送故障通知失败', { error: error.message });
@@ -620,54 +612,185 @@ class HeartbeatMonitor {
     }
 
     /**
+     * 按问题内容归类，返回对应的通知类型和模板数据
+     * @param {string} issue - 健康检查问题描述
+     * @returns {{type: string, data: Object}} 通知类型与数据
+     */
+    classifyIssueNotification(issue) {
+        // 调度器
+        if (issue.includes('调度器状态检查失败')) {
+            return { type: 'scheduler_check_failed', data: { details: issue } };
+        }
+        if (issue.includes('调度器')) {
+            return { type: 'scheduler_failure', data: { details: issue } };
+        }
+
+        // 任务与脚本
+        const taskMatch = issue.match(/^任务 (.+?): /);
+        const taskName = taskMatch ? taskMatch[1] : '未知任务';
+
+        if (issue.includes('关联脚本不存在')) {
+            return { type: 'task_script_unlinked', data: { taskName } };
+        }
+        if (issue.includes('脚本文件不存在')) {
+            const pathMatch = issue.match(/脚本文件不存在 (.+)$/);
+            return {
+                type: 'script_missing',
+                data: { taskName, scriptPath: pathMatch ? pathMatch[1] : '未知路径' }
+            };
+        }
+        if (issue.includes('脚本文件检查超时')) {
+            const pathMatch = issue.match(/脚本文件检查超时 (.+)$/);
+            return {
+                type: 'script_check_timeout',
+                data: { taskName, scriptPath: pathMatch ? pathMatch[1] : '未知路径' }
+            };
+        }
+        if (issue.includes('脚本文件无法访问')) {
+            const pathMatch = issue.match(/脚本文件无法访问 (.+?)(?: - |$)/);
+            return {
+                type: 'script_unreachable',
+                data: { taskName, scriptPath: pathMatch ? pathMatch[1] : '未知路径' }
+            };
+        }
+        if (issue.includes('任务') && issue.includes('检查失败')) {
+            return { type: 'task_check_failed', data: { details: issue } };
+        }
+
+        // 系统资源
+        if (issue.includes('内存使用量过高')) {
+            const usageMatch = issue.match(/内存使用量过高: (.+)$/);
+            return {
+                type: 'resource_memory_high',
+                data: { details: usageMatch ? usageMatch[1] : issue }
+            };
+        }
+        if (issue.includes('系统资源检查失败')) {
+            return { type: 'resource_check_failed', data: { details: issue } };
+        }
+
+        // 环境依赖
+        if (issue.includes('环境检查失败')) {
+            return { type: 'environment_check_failed', data: { details: issue } };
+        }
+        // 仅匹配真实环境检测格式（如 "Python环境: ..."）与模拟故障（如 "模拟Python环境异常"），
+        // 避免把 "健康检查执行失败: 服务不可用" 等其它类别的错误误判为环境问题
+        const envMatch =
+            issue.match(/^([A-Za-z0-9._+-]+)环境\s*[:：]/) ||
+            issue.match(/^模拟([A-Za-z0-9._+-]+)环境(?:异常|不可用)/);
+        if (envMatch) {
+            return {
+                type: 'environment_failure',
+                data: { environment: envMatch[1].trim() }
+            };
+        }
+
+        // 兜底
+        return {
+            type: 'heartbeat_failure',
+            data: { count: this.consecutiveFailures, details: issue }
+        };
+    }
+
+    /**
+     * 判断心跳是否被用户显式禁用（以调度器记录的明确意图为准）
+     * @returns {boolean}
+     */
+    isHeartbeatDisabledByUser() {
+        return this.taskScheduler?.heartbeatDisabledByUser === true;
+    }
+
+    /**
      * 尝试系统恢复
      * @param {Object} healthCheck - 健康检查结果
      */
     async attemptRecovery(healthCheck) {
-        try {
-            let recoveryAttempted = false;
-
-            // 检查调度器问题
-            if (!healthCheck.details.scheduler?.healthy) {
-                await this.logger.info('HeartbeatMonitor', '检测到调度器异常，尝试重启调度器');
-                await this.taskScheduler.restart();
-                recoveryAttempted = true;
-
-                // 发送恢复通知
-                await this.notificationManager.sendNotification('recovery_success');
-                await this.logger.info('HeartbeatMonitor', '调度器重启完成，系统已恢复');
+        const ensureMonitoringContinues = async () => {
+            // 用户显式禁用时既不自行拉起，也不改动调度器的启用标志
+            if (this.isHeartbeatDisabledByUser()) {
+                return;
             }
+            if (!this.isRunning) {
+                await this.start();
+            } else if (!this.intervalId) {
+                this.scheduleNextHeartbeat();
+            }
+            // 自行拉起/续排后同步调度器标志，避免 isRunning=true 与 heartbeatEnabled=false 不一致
+            if (typeof this.taskScheduler?.setHeartbeatEnabled === 'function') {
+                this.taskScheduler.setHeartbeatEnabled(this.isRunning);
+            }
+        };
 
-            // 检查其他类型的问题
+        try {
+            const hasSchedulerIssues = !healthCheck.details.scheduler?.healthy;
             const hasTaskIssues = !healthCheck.details.tasks?.healthy;
             const hasEnvironmentIssues = !healthCheck.details.environment?.healthy;
             const hasResourceIssues = !healthCheck.details.resources?.healthy;
 
-            if (recoveryAttempted) {
-                await this.logger.info('HeartbeatMonitor', '自动恢复操作完成，重置失败计数');
-                this.consecutiveFailures = 0;
+            if (hasSchedulerIssues) {
+                await this.logger.info('HeartbeatMonitor', '检测到调度器异常，尝试重启调度器');
+                await this.logger.info('HeartbeatMonitor', '根据配置，仅对调度器故障执行自动恢复，其他问题需要手动处理');
+
+                // restart() 会校验重启后的调度器状态，只有成功才发送恢复通知
+                const recoveryResult = await this.taskScheduler.restart();
+
+                if (recoveryResult?.success) {
+                    // 兜底确认心跳监控确实存活，避免把初始化失败当成恢复成功
+                    if (this.isRunning && this.intervalId) {
+                        await this.logger.info('HeartbeatMonitor', '调度器重启成功，系统已恢复', {
+                            message: recoveryResult.message
+                        });
+                        await this.notificationManager.sendNotification('recovery_success', {
+                            details: recoveryResult.message
+                        });
+                    } else if (this.isHeartbeatDisabledByUser()) {
+                        // 用户在恢复期间显式禁用了心跳：静默跳过，不误发 recovery_failed
+                        await this.logger.info('HeartbeatMonitor', '心跳监控已被用户禁用，跳过恢复通知与续排');
+                    } else {
+                        const reason = '调度器重启成功但心跳监控未运行';
+                        await this.logger.error('HeartbeatMonitor', '调度器重启成功但心跳监控未运行', { reason });
+                        await this.notificationManager.sendNotification('recovery_failed', {
+                            action: '重启调度器',
+                            reason
+                        });
+                        await ensureMonitoringContinues();
+                    }
+                } else {
+                    const reason = recoveryResult?.message || '未知原因';
+                    await this.logger.error('HeartbeatMonitor', '调度器重启失败，系统尚未恢复', { reason });
+                    await this.notificationManager.sendNotification('recovery_failed', {
+                        action: '重启调度器',
+                        reason
+                    });
+
+                    // 重启失败可能已停止心跳监控，重新拉起以保证后续检查、重试和告警
+                    await ensureMonitoringContinues();
+                }
             } else {
                 // 分析具体问题类型，给出更详细的说明
                 if (hasTaskIssues) {
                     await this.logger.warn('HeartbeatMonitor', '检测到任务相关问题（如脚本文件丢失），需要手动处理');
-                } else if (hasEnvironmentIssues) {
+                }
+                if (hasEnvironmentIssues) {
                     await this.logger.warn('HeartbeatMonitor', '检测到环境依赖问题，需要手动检查环境配置');
-                } else if (hasResourceIssues) {
+                }
+                if (hasResourceIssues) {
                     await this.logger.warn('HeartbeatMonitor', '检测到系统资源问题，建议检查内存使用情况');
-                } else {
+                }
+                if (!hasTaskIssues && !hasEnvironmentIssues && !hasResourceIssues) {
                     await this.logger.warn('HeartbeatMonitor', '检测到未知问题，无可执行的自动恢复操作');
                 }
 
                 await this.logger.info('HeartbeatMonitor', '根据配置，仅对调度器故障执行自动恢复，其他问题需要手动处理');
-
-                // 对于无法自动恢复的问题，在达到阈值后重置计数，避免无限累加
-                // 这样可以确保通知只发送一次，但监控会继续
-                this.consecutiveFailures = 0;
-                await this.logger.info('HeartbeatMonitor', '已重置失败计数，继续监控系统状态');
             }
 
         } catch (error) {
             await this.logger.error('HeartbeatMonitor', '恢复操作失败', { error: error.message });
+            await ensureMonitoringContinues();
+        } finally {
+            // 重置失败计数，避免无限累加；下一次达到阈值时会重新评估并重试恢复
+            this.consecutiveFailures = 0;
+            await this.logger.info('HeartbeatMonitor', '已重置失败计数，继续监控系统状态');
         }
     }
 

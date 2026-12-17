@@ -20,6 +20,10 @@ class TaskScheduler {
     const userDataPath = app.getPath('userData') || path.join(os.homedir(), '.script-manager');
     this.dataFile = path.join(userDataPath, 'tasks.json');
     this.isRunning = false;
+    this.heartbeatEnabled = false;
+    this.heartbeatInitFailed = false;
+    // 明确的用户意图：用户在配置中显式禁用心跳后，自动恢复流程不得再拉活
+    this.heartbeatDisabledByUser = false;
 
     // 初始化心跳监控器（但不立即启动）
     this.heartbeatMonitor = new HeartbeatMonitor(this, tray);
@@ -86,53 +90,113 @@ class TaskScheduler {
    * 启动调度器
    */
   async startScheduler() {
-    if (this.isRunning) return;
+    if (this.isRunning) return true;
 
-    this.isRunning = true;
-    console.log('TaskScheduler: 调度器已启动');
+    try {
+      // 为所有启用的任务设置定时器
+      this.tasks.forEach(task => {
+        if (task.enabled) {
+          this.scheduleTask(task);
+        }
+      });
 
-    // 为所有启用的任务设置定时器
-    this.tasks.forEach(task => {
-      if (task.enabled) {
-        this.scheduleTask(task);
-      }
+      // 心跳监控 start() 会立即执行首次 performHeartbeat 并读取 getStatus().isRunning，
+      // 因此需先置为运行中；心跳初始化内部已兜底，失败只降级心跳，不影响任务调度
+      this.isRunning = true;
+
+      // 检查设置并启动心跳监控（失败不抛出，任务定时器保留）
+      await this.initializeHeartbeatMonitor();
+
+      console.log('TaskScheduler: 调度器已启动');
+      return true;
+    } catch (error) {
+      console.error('TaskScheduler: 调度器启动失败:', error);
+      await this.resetRuntimeState();
+      return false;
+    }
+  }
+
+  /**
+   * 复位运行状态并清理定时器与心跳监控残留
+   */
+  async resetRuntimeState() {
+    this.isRunning = false;
+    this.heartbeatEnabled = false;
+    this.heartbeatInitFailed = false;
+
+    this.timers.forEach(timer => {
+      clearTimeout(timer);
     });
+    this.timers.clear();
 
-    // 检查设置并启动心跳监控
-    await this.initializeHeartbeatMonitor();
+    try {
+      await this.heartbeatMonitor.stop();
+    } catch (error) {
+      console.error('TaskScheduler: 清理心跳监控失败:', error);
+    }
   }
 
   /**
    * 初始化心跳监控器
    */
   async initializeHeartbeatMonitor() {
+    this.heartbeatInitFailed = false;
     try {
       // 获取设置管理器
       const SettingsManager = require('./settings-manager');
       const settingsManager = new SettingsManager();
       const settingsResult = await settingsManager.loadSettings();
 
-      if (!settingsResult.success) {
-        console.error('TaskScheduler: 读取心跳监控设置失败');
-        return;
+      if (!settingsResult || !settingsResult.success || !settingsResult.settings) {
+        console.error('TaskScheduler: 读取心跳监控设置失败，心跳监控按关闭处理:', settingsResult?.error || '设置数据无效');
+        this.heartbeatInitFailed = true;
+        this.heartbeatEnabled = false;
+        await this.heartbeatMonitor.stop();
+        return false;
       }
 
       // 启动前应用完整配置，确保首次检查使用用户保存的值
       const settings = settingsResult.settings;
       if (!this.heartbeatMonitor.updateConfig(settings)) {
-        console.error('TaskScheduler: 应用心跳监控设置失败');
-        return;
+        throw new Error('应用心跳监控设置失败');
       }
+
+      // 持久化配置里的 heartbeatEnabled=false 属于明确的用户禁用意图
+      if (settings.heartbeatEnabled === false) {
+        this.heartbeatDisabledByUser = true;
+      }
+
+      // 用户本轮已显式禁用（可能尚未落盘）优先，避免恢复流程重新拉活心跳
+      if (this.heartbeatDisabledByUser) {
+        this.heartbeatEnabled = false;
+        await this.heartbeatMonitor.stop();
+        console.log('TaskScheduler: 用户已显式禁用心跳监控，跳过启动');
+        return true;
+      }
+
+      this.heartbeatEnabled = !!settings.heartbeatEnabled;
 
       if (settings.heartbeatEnabled) {
         // 启动心跳监控
         await this.heartbeatMonitor.start();
+        if (!this.heartbeatMonitor.isRunning) {
+          throw new Error('心跳监控启动失败');
+        }
         console.log('TaskScheduler: 心跳监控已启动');
       } else {
         console.log('TaskScheduler: 心跳监控已禁用，跳过启动');
       }
+      return true;
     } catch (error) {
-      console.error('TaskScheduler: 初始化心跳监控失败:', error);
+      console.error('TaskScheduler: 初始化心跳监控失败，心跳监控按关闭处理:', error);
+      this.heartbeatInitFailed = true;
+      this.heartbeatEnabled = false;
+      try {
+        await this.heartbeatMonitor.stop();
+      } catch (stopError) {
+        console.error('TaskScheduler: 清理心跳监控失败:', stopError);
+      }
+      return false;
     }
   }
 
@@ -546,16 +610,98 @@ class TaskScheduler {
 
   /**
    * 重启调度器（用于心跳监控恢复）
+   * @returns {Promise<{success: boolean, message: string}>} 重启结果，重启后校验调度器状态
    */
   async restart() {
     console.log('TaskScheduler: 开始重启调度器');
-    await this.stopScheduler();
+    // 初始化失败也算「本应开启心跳」，否则无法区分「初始化失败」与「配置禁用」；
+    // 但用户显式禁用优先，任何情况下都不得在自动恢复中重新拉起心跳
+    const shouldKeepHeartbeat =
+      !this.heartbeatDisabledByUser &&
+      (this.heartbeatEnabled || this.heartbeatInitFailed || this.heartbeatMonitor?.isRunning === true);
 
-    // 等待一小段时间确保完全停止
-    await new Promise(resolve => setTimeout(resolve, 1000));
+    /**
+     * 恢复心跳监控
+     * @returns {Promise<boolean>} 恢复后心跳监控是否确实在运行（无需保留心跳时视为成功）
+     */
+    const restoreHeartbeat = async () => {
+      // 重新确认用户意图：restart() 的停止/等待窗口内用户可能刚禁用了心跳
+      if (this.heartbeatDisabledByUser) {
+        return true;
+      }
+      if (!shouldKeepHeartbeat || !this.heartbeatMonitor) {
+        return true;
+      }
+      try {
+        this.heartbeatEnabled = true;
+        if (!this.heartbeatMonitor.isRunning) {
+          await this.heartbeatMonitor.start();
+        }
+        // 启动期间用户又禁用了心跳：保持停止，不回写用户设置
+        if (this.heartbeatDisabledByUser) {
+          try {
+            await this.heartbeatMonitor.stop();
+          } catch (stopError) {
+            console.error('TaskScheduler: 停用心跳监控失败:', stopError);
+          }
+          this.heartbeatEnabled = false;
+          return true;
+        }
+        if (!this.heartbeatMonitor.isRunning) {
+          this.heartbeatEnabled = false;
+          this.heartbeatInitFailed = true;
+          console.error('TaskScheduler: 重启后恢复心跳监控失败');
+          return false;
+        }
+        this.heartbeatInitFailed = false;
+        return true;
+      } catch (error) {
+        this.heartbeatEnabled = false;
+        this.heartbeatInitFailed = true;
+        console.error('TaskScheduler: 重启后恢复心跳监控失败:', error);
+        return false;
+      }
+    };
 
-    await this.startScheduler();
-    console.log('TaskScheduler: 调度器重启完成');
+    try {
+      await this.stopScheduler();
+
+      // 等待一小段时间确保完全停止
+      await new Promise(resolve => setTimeout(resolve, 1000));
+
+      const started = await this.startScheduler();
+
+      // 重启后校验状态（含心跳监控），避免把失败当成恢复成功
+      const status = this.getStatus();
+      const schedulerOk = started && status.isRunning;
+      const heartbeatOk =
+        this.heartbeatDisabledByUser ||
+        !shouldKeepHeartbeat ||
+        this.heartbeatMonitor?.isRunning === true;
+      if (schedulerOk && heartbeatOk) {
+        console.log('TaskScheduler: 调度器重启完成');
+        return { success: true, message: '调度器重启成功' };
+      }
+
+      if (schedulerOk && !heartbeatOk) {
+        console.error('TaskScheduler: 心跳监控重启后仍未运行');
+        const restored = await restoreHeartbeat();
+        if (restored) {
+          console.log('TaskScheduler: 调度器重启完成（心跳监控已恢复）');
+          return { success: true, message: '调度器重启成功' };
+        }
+        return { success: false, message: '心跳监控重启后仍未运行' };
+      }
+
+      console.error('TaskScheduler: 调度器重启后仍未运行');
+      await restoreHeartbeat();
+      return { success: false, message: '调度器重启后仍未运行' };
+    } catch (error) {
+      console.error('TaskScheduler: 调度器重启失败:', error);
+      await this.resetRuntimeState();
+      await restoreHeartbeat();
+      return { success: false, message: `调度器恢复失败: ${error.message}` };
+    }
   }
 
   /**
@@ -592,6 +738,13 @@ class TaskScheduler {
    */
   getHeartbeatStatus() {
     return this.heartbeatMonitor ? this.heartbeatMonitor.getStatus() : null;
+  }
+
+  /**
+   * 同步心跳启用标志（供心跳监控器自行拉起后回调，保证标志与真实运行状态一致）
+   */
+  setHeartbeatEnabled(enabled) {
+    this.heartbeatEnabled = !!enabled;
   }
 
   /**
@@ -649,28 +802,60 @@ class TaskScheduler {
         return false;
       }
 
+      const hasEnabledFlag = typeof config.heartbeatEnabled === 'boolean';
+      if (hasEnabledFlag) {
+        // 记录明确的用户意图：显式禁用后，自动恢复不得再拉活心跳
+        this.heartbeatDisabledByUser = !config.heartbeatEnabled;
+        this.heartbeatEnabled = !!config.heartbeatEnabled;
+      }
+
       // 关闭时先停止，避免间隔变化触发的重启把监控再次打开
       const isCurrentlyRunning = this.heartbeatMonitor.isRunning;
-      if (typeof config.heartbeatEnabled === 'boolean') {
-        if (!config.heartbeatEnabled && isCurrentlyRunning) {
-          await this.heartbeatMonitor.stop();
+      if (hasEnabledFlag && !config.heartbeatEnabled) {
+        await this.heartbeatMonitor.stop();
+        this.heartbeatEnabled = false;
+        if (isCurrentlyRunning) {
           console.log('TaskScheduler: 心跳监控已禁用');
         }
       }
 
       // 启用前应用其他配置，首次检查才不会使用默认值
       if (!this.heartbeatMonitor.updateConfig(config)) {
+        if (hasEnabledFlag) {
+          this.heartbeatEnabled = !!this.heartbeatMonitor.isRunning;
+        }
         return false;
       }
 
-      if (config.heartbeatEnabled && !isCurrentlyRunning) {
-        await this.heartbeatMonitor.start();
-        console.log('TaskScheduler: 心跳监控已启用');
+      if (hasEnabledFlag && config.heartbeatEnabled) {
+        if (!isCurrentlyRunning) {
+          await this.heartbeatMonitor.start();
+        }
+        if (!this.heartbeatMonitor.isRunning) {
+          console.error('TaskScheduler: 心跳监控启动失败');
+          this.heartbeatEnabled = false;
+          try {
+            await this.heartbeatMonitor.stop();
+          } catch (stopError) {
+            console.error('TaskScheduler: 清理心跳监控失败:', stopError);
+          }
+          return false;
+        }
+        this.heartbeatEnabled = true;
+        if (!isCurrentlyRunning) {
+          console.log('TaskScheduler: 心跳监控已启用');
+        }
+      } else if (hasEnabledFlag) {
+        this.heartbeatEnabled = !!this.heartbeatMonitor.isRunning;
       }
 
+      this.heartbeatInitFailed = false;
       return true;
     } catch (error) {
       console.error('TaskScheduler: 更新心跳监控配置失败:', error);
+      if (this.heartbeatMonitor) {
+        this.heartbeatEnabled = !!this.heartbeatMonitor.isRunning;
+      }
       return false;
     }
   }

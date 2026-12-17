@@ -39,10 +39,55 @@ class NotificationManager {
                 body: '任务调度器停止运行，正在重启调度服务',
                 level: 'ERROR'
             },
+            'scheduler_check_failed': {
+                title: '{icon} 调度器检查失败',
+                body: '调度器状态检查过程异常，请检查系统状态',
+                level: 'ERROR'
+            },
+            'task_script_unlinked': {
+                title: '{icon} 脚本关联异常',
+                body: '任务 {taskName} 关联的脚本数据缺失，请检查任务配置',
+                level: 'WARNING'
+            },
+            'script_check_timeout': {
+                title: '{icon} 脚本检查超时',
+                body: '任务 {taskName} 的脚本路径检查超时：{scriptPath}',
+                level: 'WARNING'
+            },
+            'script_unreachable': {
+                title: '{icon} 脚本文件无法访问',
+                body: '任务 {taskName} 的脚本文件无法访问：{scriptPath}',
+                level: 'WARNING'
+            },
+            'task_check_failed': {
+                title: '{icon} 任务检查失败',
+                body: '任务健康检查过程异常，请检查任务配置',
+                level: 'ERROR'
+            },
+            'resource_memory_high': {
+                title: '{icon} 内存使用过高',
+                body: '应用内存使用量过高（{details}），建议关注内存使用情况',
+                level: 'WARNING'
+            },
+            'resource_check_failed': {
+                title: '{icon} 资源检查失败',
+                body: '系统资源检查过程异常，请检查系统状态',
+                level: 'ERROR'
+            },
+            'environment_check_failed': {
+                title: '{icon} 环境检查失败',
+                body: '环境依赖检查过程异常，请检查系统环境',
+                level: 'ERROR'
+            },
             'recovery_success': {
                 title: '{icon} 系统自动恢复',
                 body: '调度器已重新启动，系统恢复正常',
                 level: 'SUCCESS'
+            },
+            'recovery_failed': {
+                title: '{icon} 自动恢复失败',
+                body: '{action}失败：{reason}',
+                level: 'ERROR'
             },
             'heartbeat_failure': {
                 title: '{icon} 心跳监控异常',

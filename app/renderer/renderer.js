@@ -45,6 +45,7 @@ class ScriptManager {
     this.searchQuery = '';
     this.selectedScript = null;
     this.settings = null;
+    this.lastHeartbeatState = null;
 
     // DOM元素引用
     this.elements = {};
@@ -66,6 +67,9 @@ class ScriptManager {
     try {
       // 获取DOM元素引用
       this.initializeElements();
+
+      // 显示应用版本（从 package.json 动态读取）
+      await this.updateAppVersion();
 
       // 设置事件监听器
       this.setupEventListeners();
@@ -128,6 +132,9 @@ class ScriptManager {
     this.elements.heartbeatText = document.getElementById('heartbeat-text');
     this.elements.heartbeatTime = document.getElementById('heartbeat-time');
 
+    // 开发模式专用：测试控制台入口
+    this.elements.devConsoleBtn = document.getElementById('dev-console-btn');
+
     // 模态对话框
     this.elements.modalOverlay = document.getElementById('modal-overlay');
     this.elements.modalTitle = document.getElementById('modal-title');
@@ -155,6 +162,19 @@ class ScriptManager {
     this.elements.countPowershell = document.getElementById('count-powershell');
     this.elements.countBash = document.getElementById('count-bash');
     this.elements.countOther = document.getElementById('count-other');
+  }
+
+  async updateAppVersion() {
+    const el = document.querySelector('.version-info');
+    if (!el || !window.electronAPI?.getAppVersion) return;
+    try {
+      const version = await window.electronAPI.getAppVersion();
+      if (version) {
+        el.textContent = 'v' + version;
+      }
+    } catch (error) {
+      console.error('获取应用版本失败:', error);
+    }
   }
 
   setupEventListeners() {
@@ -206,6 +226,21 @@ class ScriptManager {
     this.elements.heartbeatStatus?.addEventListener('click', () => {
       this.triggerManualHeartbeatCheck();
     });
+
+    // 开发模式专用：显示并绑定测试控制台入口
+    if (window.electronAPI.isDev && this.elements.devConsoleBtn) {
+      this.elements.devConsoleBtn.style.display = '';
+      this.elements.devConsoleBtn.addEventListener('click', async () => {
+        try {
+          const result = await window.electronAPI.openTestConsole();
+          if (!result.success) {
+            this.showNotification('打开测试控制台失败: ' + result.error, 'error');
+          }
+        } catch (error) {
+          this.showNotification('打开测试控制台失败: ' + error.message, 'error');
+        }
+      });
+    }
 
     // 模态对话框关闭
     this.elements.modalClose?.addEventListener('click', () => {
@@ -1828,14 +1863,29 @@ class ScriptManager {
    * 设置心跳状态刷新定时器
    */
   async setupHeartbeatStatusRefresh() {
-    try {
-      // 清除现有的定时器
+    const refreshToken = (this.heartbeatRefreshToken || 0) + 1;
+    this.heartbeatRefreshToken = refreshToken;
+
+    const replaceRefreshInterval = (refreshInterval) => {
       if (this.heartbeatRefreshInterval) {
         clearInterval(this.heartbeatRefreshInterval);
+        this.heartbeatRefreshInterval = null;
       }
 
+      this.heartbeatRefreshInterval = setInterval(() => {
+        this.updateHeartbeatStatus();
+      }, refreshInterval);
+    };
+
+    try {
       // 获取当前心跳监控配置
       const result = await window.electronAPI.getHeartbeatStatus();
+
+      // 并发调用时只有最后一次调用可以创建定时器
+      if (refreshToken !== this.heartbeatRefreshToken) {
+        return;
+      }
+
       let refreshInterval = 30000; // 默认30秒
 
       if (result.success && result.status) {
@@ -1845,17 +1895,17 @@ class ScriptManager {
 
       console.log(`设置状态栏刷新间隔: ${refreshInterval}ms (${refreshInterval/1000}秒)`);
 
-      // 设置新的定时刷新
-      this.heartbeatRefreshInterval = setInterval(() => {
-        this.updateHeartbeatStatus();
-      }, refreshInterval);
+      // 设置新的定时刷新（await 后再清理旧句柄，避免并发调用泄漏）
+      replaceRefreshInterval(refreshInterval);
 
     } catch (error) {
+      if (refreshToken !== this.heartbeatRefreshToken) {
+        return;
+      }
+
       console.error('设置心跳状态刷新失败:', error);
       // 降级到默认30秒刷新
-      this.heartbeatRefreshInterval = setInterval(() => {
-        this.updateHeartbeatStatus();
-      }, 30000);
+      replaceRefreshInterval(30000);
     }
   }
 
@@ -1917,19 +1967,24 @@ class ScriptManager {
     const { isHealthy, lastCheck, consecutiveFailures, failureThreshold = 3 } = this.heartbeatStatus;
 
     // 设置状态图标和文本
+    let state;
     if (isHealthy) {
       this.elements.heartbeatIcon.textContent = '💚';
       this.elements.heartbeatText.textContent = '心跳正常';
       this.elements.heartbeatStatus.className = 'status-item heartbeat-status healthy';
+      state = 'healthy';
     } else if (consecutiveFailures < failureThreshold) {
       this.elements.heartbeatIcon.textContent = '💛';
       this.elements.heartbeatText.textContent = '心跳警告';
       this.elements.heartbeatStatus.className = 'status-item heartbeat-status warning';
+      state = 'warning';
     } else {
       this.elements.heartbeatIcon.textContent = '❤️';
       this.elements.heartbeatText.textContent = '心跳异常';
       this.elements.heartbeatStatus.className = 'status-item heartbeat-status error';
+      state = 'error';
     }
+    this.updateHeartbeatPulse(state);
 
     // 设置最后检查时间
     if (lastCheck) {
@@ -1957,6 +2012,22 @@ class ScriptManager {
     this.elements.heartbeatText.textContent = '心跳未启动';
     this.elements.heartbeatTime.textContent = '--:--';
     this.elements.heartbeatStatus.className = 'status-item heartbeat-status disabled';
+    this.updateHeartbeatPulse('disabled');
+  }
+
+  /**
+   * 心跳状态变化时播放有限次脉冲（避免常驻无限动画持续产帧）
+   */
+  updateHeartbeatPulse(state) {
+    const icon = this.elements.heartbeatIcon;
+    if (!icon) return;
+    if (this.lastHeartbeatState === state) return;
+
+    this.lastHeartbeatState = state;
+    icon.classList.remove('heartbeat-pulse');
+    // 强制读取布局，确保连续状态变化时动画能重新开始
+    void icon.offsetWidth;
+    icon.classList.add('heartbeat-pulse');
   }
 
   /**

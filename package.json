@@ -1,6 +1,6 @@
 {
   "name": "scripts-manager",
-  "version": "1.3.9",
+  "version": "1.4.0",
   "description": "Scripts Manager - 轻量级脚本管理工具",
   "main": "main.js",
   "scripts": {
@@ -44,6 +44,7 @@
       "main.js",
       "preload.js",
       "app/**/*",
+      "!app/renderer/test-console.html",
       "assets/**/*",
       "node_modules/**/*",
       "package.json"

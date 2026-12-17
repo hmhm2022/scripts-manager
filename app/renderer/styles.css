@@ -585,11 +585,19 @@ body {
 
 .heartbeat-icon {
   margin-right: 4px;
-  animation: heartbeat 2s ease-in-out infinite;
 }
 
-.heartbeat-status.error .heartbeat-icon {
-  animation: heartbeat-error 1s ease-in-out infinite;
+/*
+ * 仅在心跳状态变化时由 JS 挂上 heartbeat-pulse 播放有限次脉冲。
+ * 不使用 infinite：常驻动画会持续产生提交帧，在 Chromium 118 上导致
+ * CompositorFrameReportingController 的 dropped-frame map 持续增长。
+ */
+.heartbeat-icon.heartbeat-pulse {
+  animation: heartbeat 2s ease-in-out 1;
+}
+
+.heartbeat-status.error .heartbeat-icon.heartbeat-pulse {
+  animation: heartbeat-error 1s ease-in-out 2;
 }
 
 .heartbeat-text {

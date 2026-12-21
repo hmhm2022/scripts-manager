@@ -22,32 +22,40 @@ if (process.platform === 'win32') {
 }
 
 // 在应用启动前进行全面的错误抑制配置
-app.commandLine.appendSwitch('--disable-gpu');
-app.commandLine.appendSwitch('--disable-gpu-sandbox');
-app.commandLine.appendSwitch('--disable-software-rasterizer');
-app.commandLine.appendSwitch('--disable-gpu-memory-buffer-compositor-resources');
-app.commandLine.appendSwitch('--disable-gpu-memory-buffer-video-frames');
-app.commandLine.appendSwitch('--disable-background-timer-throttling');
-app.commandLine.appendSwitch('--disable-backgrounding-occluded-windows');
-app.commandLine.appendSwitch('--disable-renderer-backgrounding');
-app.commandLine.appendSwitch('--disable-features=TranslateUI');
-app.commandLine.appendSwitch('--disable-ipc-flooding-protection');
-app.commandLine.appendSwitch('--no-sandbox');
-app.commandLine.appendSwitch('--disable-gpu-process-crash-limit');
-app.commandLine.appendSwitch('--disable-gl-drawing-for-tests');
-app.commandLine.appendSwitch('--disable-accelerated-2d-canvas');
-app.commandLine.appendSwitch('--disable-accelerated-jpeg-decoding');
-app.commandLine.appendSwitch('--disable-accelerated-mjpeg-decode');
-app.commandLine.appendSwitch('--disable-accelerated-video-decode');
-app.commandLine.appendSwitch('--disable-accelerated-video-encode');
-app.commandLine.appendSwitch('--disable-gpu-rasterization');
-app.commandLine.appendSwitch('--disable-gpu-compositing');
-app.commandLine.appendSwitch('--disable-3d-apis');
-app.commandLine.appendSwitch('--disable-webgl');
-app.commandLine.appendSwitch('--disable-webgl2');
-app.commandLine.appendSwitch('--use-gl=swiftshader');
-app.commandLine.appendSwitch('--ignore-gpu-blacklist');
-app.commandLine.appendSwitch('--disable-dev-shm-usage');
+// appendSwitch(name, value) 的 name 不带 "--" 前缀（历史带前缀写法同样会生效，
+// 只有键名里含 "=" 的写法无效）。保留 1.4.0 的 GPU/GL/硬件加速禁用开关组合，
+// 使渲染路径与 1.4.0 一致：实测 gpu 进程命令行为 --use-gl=disabled（该值由
+// Chromium 依据 disable-gpu 等开关推导，非本程序直接传入），避免回退到 SwiftShader WebGL。
+// 后台节流与后台化：心跳监控、状态栏刷新依赖后台定时器不被节流
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+// 功能裁剪与 IPC 洪泛保护
+app.commandLine.appendSwitch('disable-features', 'TranslateUI');
+app.commandLine.appendSwitch('disable-ipc-flooding-protection');
+// GPU/GL/合成器/硬件解码：渲染路径与 1.4.0 一致（实测 gpu 进程命令行为 --use-gl=disabled，
+// 由 Chromium 依据 disable-gpu 等开关推导，非本程序传入的开关）
+app.commandLine.appendSwitch('disable-gpu');
+app.commandLine.appendSwitch('disable-gpu-sandbox');
+app.commandLine.appendSwitch('disable-software-rasterizer');
+app.commandLine.appendSwitch('disable-gpu-memory-buffer-compositor-resources');
+app.commandLine.appendSwitch('disable-gpu-memory-buffer-video-frames');
+app.commandLine.appendSwitch('disable-gpu-process-crash-limit');
+app.commandLine.appendSwitch('disable-gl-drawing-for-tests');
+app.commandLine.appendSwitch('disable-accelerated-2d-canvas');
+app.commandLine.appendSwitch('disable-accelerated-jpeg-decoding');
+app.commandLine.appendSwitch('disable-accelerated-mjpeg-decode');
+app.commandLine.appendSwitch('disable-accelerated-video-decode');
+app.commandLine.appendSwitch('disable-accelerated-video-encode');
+app.commandLine.appendSwitch('disable-gpu-rasterization');
+app.commandLine.appendSwitch('disable-gpu-compositing');
+app.commandLine.appendSwitch('disable-webgl');
+app.commandLine.appendSwitch('disable-webgl2');
+app.commandLine.appendSwitch('ignore-gpu-blacklist');
+// 软件渲染下仍会初始化 SwiftShader，关闭 3D/WebGL 可省内存、避免 GPU 进程报错
+app.commandLine.appendSwitch('disable-3d-apis');
+// Linux 容器 /dev/shm 容量问题（Windows 上是无副作用的空操作，构建目标含 linux/mac 故保留）
+app.commandLine.appendSwitch('disable-dev-shm-usage');
 
 // 禁用GPU加速以避免GPU进程错误
 app.disableHardwareAcceleration();
@@ -622,6 +630,52 @@ class ScriptManagerApp {
         return { success: result, message: result ? '托盘通知测试成功' : '托盘通知测试失败' };
       } catch (error) {
         console.error('测试托盘通知失败:', error);
+        return { success: false, error: error.message };
+      }
+    });
+
+    // 测试紧急通知
+    ipcMain.handle('test-urgent-notification', async () => {
+      try {
+        const { Notification } = require('electron');
+        const supported = Notification.isSupported();
+        if (!supported) {
+          return { success: false, error: '系统不支持通知功能', supported };
+        }
+
+        const notificationManager = this.taskScheduler?.heartbeatMonitor?.notificationManager;
+        if (!notificationManager) {
+          return { success: false, error: 'NotificationManager未初始化', supported };
+        }
+
+        // 诊断按钮不受通知开关（heartbeatNotifications）限制：
+        // 直接走 sendSystemNotification，不经过 sendNotification 的 enabled 检查
+        const title = '🚨 紧急通知测试';
+        const body = '这是一个高优先级的紧急通知！如果您看到这条消息，说明通知系统工作正常。请检查Windows通知设置以确保应用通知已启用。';
+
+        const result = await notificationManager.sendSystemNotification({
+          type: 'test',
+          level: 'ERROR',
+          title,
+          body,
+          urgency: 'critical',
+          silent: false,
+          timeoutType: 'never',
+          timestamp: new Date().toISOString()
+        });
+
+        // 同时发送一条错误级托盘气球
+        const trayResult = notificationManager.sendTrayNotification({
+          type: 'test',
+          level: 'ERROR',
+          title,
+          body: '请检查系统通知区域！',
+          timestamp: new Date().toISOString()
+        });
+
+        return { success: result, trayNotification: trayResult, supported };
+      } catch (error) {
+        console.error('测试紧急通知失败:', error);
         return { success: false, error: error.message };
       }
     });

@@ -59,7 +59,7 @@ class SettingsManager {
       minimizeToTray: false,
       // 心跳监控设置
       heartbeatEnabled: true,
-      heartbeatInterval: 10000, // 10秒
+      heartbeatInterval: 60000, // 60秒（可配范围 10000~300000）
       heartbeatFailureThreshold: 3, // 3次失败
       heartbeatNotifications: true,
       heartbeatLogging: true,

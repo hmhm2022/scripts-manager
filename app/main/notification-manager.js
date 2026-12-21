@@ -2,6 +2,11 @@ const { Notification } = require('electron');
 const path = require('path');
 const { appLog } = require('./logger-config');
 
+// 去重记录表的数量上限（超过后按时间淘汰最旧条目），避免 lastNotifications 无限增长
+const MAX_DEDUPLICATION_ENTRIES = 500;
+// 通知未送达日志的节流间隔：同一去重键 10 分钟内最多写一条 warn
+const DELIVERY_FAILURE_WARN_INTERVAL_MS = 10 * 60 * 1000;
+
 /**
  * 通知管理器 - 处理系统通知、托盘通知和应用内状态更新
  */
@@ -13,6 +18,7 @@ class NotificationManager {
         this.maxHistorySize = 50; // 最大历史记录数量
         this.lastNotifications = new Map(); // 去重机制
         this.deduplicationWindow = 5 * 60 * 1000; // 5分钟去重窗口
+        this.deliveryFailureWarnAt = new Map(); // 未送达日志节流（去重键 -> 上次写 warn 时间戳）
 
         // 通知级别配置
         this.levels = {
@@ -81,7 +87,7 @@ class NotificationManager {
             },
             'recovery_success': {
                 title: '{icon} 系统自动恢复',
-                body: '调度器已重新启动，系统恢复正常',
+                body: '{details}',
                 level: 'SUCCESS'
             },
             'recovery_failed': {
@@ -128,24 +134,39 @@ class NotificationManager {
     }
 
     /**
-     * 发送通知
+     * 发送通知（保持既有 boolean 返回值，向后兼容所有调用点）
+     * @param {string} type - 通知类型
+     * @param {Object} data - 通知数据
+     * @param {Object} options - 通知选项（传 returnResult: true 时返回结构化结果）
+     * @returns {boolean|{ok: boolean, reason: string}} 默认返回是否成功发送
+     */
+    async sendNotification(type, data = {}, options = {}) {
+        const result = await this.sendNotificationDetailed(type, data, options);
+        return options.returnResult ? result : result.ok;
+    }
+
+    /**
+     * 发送通知并返回结构化结果，区分三种 false 原因：
+     * - disabled：通知开关关闭（用户设置，不是投递失败）
+     * - deduped：5 分钟去重命中（正常去重，不是投递失败）
+     * - delivery_failed：真正投递失败（托盘不可用/气球抛错/系统通知失败/发送异常）
      * @param {string} type - 通知类型
      * @param {Object} data - 通知数据
      * @param {Object} options - 通知选项
-     * @returns {boolean} 是否成功发送
+     * @returns {Promise<{ok: boolean, reason: string}>} 结果与原因
      */
-    async sendNotification(type, data = {}, options = {}) {
+    async sendNotificationDetailed(type, data = {}, options = {}) {
         try {
             // 检查通知功能是否启用
             if (!this.enabled) {
                 appLog.debug(`NotificationManager: 通知功能已禁用，跳过通知 - ${type}`);
-                return false;
+                return { ok: false, reason: 'disabled' };
             }
 
             const template = this.templates[type];
             if (!template) {
                 console.error(`未知的通知类型: ${type}`);
-                return false;
+                return { ok: false, reason: 'unknown_type' };
             }
 
             const level = options.level || template.level;
@@ -160,11 +181,17 @@ class NotificationManager {
                 timestamp: new Date().toISOString(),
                 data: data
             };
+            if (options.dedupeKey) {
+                notification.dedupeKey = options.dedupeKey;
+            }
+
+            // 每次发送顺带清理过期/超量的去重记录，避免表无限增长
+            this.cleanupDeduplication();
 
             // 去重检查
             if (this.isDuplicate(notification)) {
                 appLog.debug(`NotificationManager: 跳过重复通知 - ${type}`);
-                return false;
+                return { ok: false, reason: 'deduped' };
             }
 
             let notificationSent = false;
@@ -179,18 +206,25 @@ class NotificationManager {
                 notificationSent = systemNotificationSent || trayUpdated;
             }
 
-            // 记录通知历史
-            this.addToHistory(notification);
+            // 只有真正送达才记录历史与去重：
+            // 投递失败（托盘不可用/气球抛错/系统不支持）时若写入去重记录，
+            // 上层重试会被 5 分钟去重永久吃掉，永远补不回来
+            if (notificationSent) {
+                this.addToHistory(notification);
+                this.updateDeduplication(notification);
+                appLog.info(`NotificationManager: 通知已发送 - ${notification.title}`);
+                return { ok: true, reason: 'sent' };
+            }
 
-            // 更新去重记录
-            this.updateDeduplication(notification);
-
-            appLog.info(`NotificationManager: 通知已发送 - ${notification.title}`);
-            return notificationSent;
+            // 未送达日志按去重键节流，避免托盘长期不可用时刷日志；通知本身每次都会尝试
+            if (this.shouldLogDeliveryFailure(this.getDedupeKey(notification))) {
+                appLog.warn(`NotificationManager: 通知未送达，不记录历史与去重以允许重试 - ${notification.title}`);
+            }
+            return { ok: false, reason: 'delivery_failed' };
 
         } catch (error) {
             appLog.error('NotificationManager: 发送通知失败', error.message);
-            return false;
+            return { ok: false, reason: 'delivery_failed' };
         }
     }
 
@@ -207,13 +241,22 @@ class NotificationManager {
                 return false;
             }
 
-            const systemNotification = new Notification({
+            // 允许调用方按条覆盖 silent / urgency / timeoutType（测试紧急通知等场景），
+            // 未提供时保持原有按级别推导的行为
+            const notificationOptions = {
                 title: notification.title,
                 body: notification.body,
                 icon: this.getNotificationIcon(notification.level),
-                silent: notification.level === 'INFO', // INFO级别静默通知
-                urgency: this.getUrgency(notification.level)
-            });
+                silent: typeof notification.silent === 'boolean'
+                    ? notification.silent
+                    : notification.level === 'INFO', // INFO级别静默通知
+                urgency: notification.urgency || this.getUrgency(notification.level)
+            };
+            if (notification.timeoutType) {
+                notificationOptions.timeoutType = notification.timeoutType;
+            }
+
+            const systemNotification = new Notification(notificationOptions);
 
             // 添加点击事件处理
             systemNotification.on('click', () => {
@@ -304,10 +347,21 @@ class NotificationManager {
     formatTemplate(template, data) {
         let result = template;
         for (const [key, value] of Object.entries(data)) {
-            const placeholder = `{${key}}`;
-            result = result.replace(new RegExp(placeholder, 'g'), value || '');
+            // 0 是有效值（例如剩余空间 0%），不能用 value || '' 吞掉；
+            // 用 split/join 既不做正则转义，也不让值里的 $ 被 String.replace 当成替换模式
+            const replacement = (value === undefined || value === null) ? '' : String(value);
+            result = result.split(`{${key}}`).join(replacement);
         }
         return result;
+    }
+
+    /**
+     * 构造去重键：优先使用调用方传入的自定义键，否则沿用 type + level
+     * @param {Object} notification - 通知对象
+     * @returns {string} 去重键
+     */
+    getDedupeKey(notification) {
+        return notification.dedupeKey || `${notification.type}_${notification.level}`;
     }
 
     /**
@@ -316,7 +370,7 @@ class NotificationManager {
      * @returns {boolean} 是否重复
      */
     isDuplicate(notification) {
-        const key = `${notification.type}_${notification.level}`;
+        const key = this.getDedupeKey(notification);
         const lastNotification = this.lastNotifications.get(key);
 
         if (!lastNotification) {
@@ -332,11 +386,86 @@ class NotificationManager {
      * @param {Object} notification - 通知对象
      */
     updateDeduplication(notification) {
-        const key = `${notification.type}_${notification.level}`;
+        const key = this.getDedupeKey(notification);
         this.lastNotifications.set(key, {
             timestamp: notification.timestamp,
             title: notification.title
         });
+        // 写入后立即按过期时间/数量上限清理，保证表大小有上界
+        this.cleanupDeduplication();
+    }
+
+    /**
+     * 清理去重表：删除超过 2× 去重窗口的过期条目，并按数量上限淘汰最旧条目；
+     * 同时清理过期的未送达日志节流记录（每次发送通知时顺带调用）
+     * @param {number} now - 当前时间戳
+     */
+    cleanupDeduplication(now = Date.now()) {
+        const maxAge = this.deduplicationWindow * 2;
+        for (const [key, entry] of Array.from(this.lastNotifications.entries())) {
+            const ts = entry && entry.timestamp ? new Date(entry.timestamp).getTime() : NaN;
+            if (!Number.isFinite(ts) || now - ts > maxAge) {
+                this.lastNotifications.delete(key);
+            }
+        }
+        if (this.lastNotifications.size > MAX_DEDUPLICATION_ENTRIES) {
+            const sorted = Array.from(this.lastNotifications.entries()).sort((a, b) => {
+                const ta = new Date(a[1].timestamp).getTime() || 0;
+                const tb = new Date(b[1].timestamp).getTime() || 0;
+                return ta - tb;
+            });
+            const removeCount = this.lastNotifications.size - MAX_DEDUPLICATION_ENTRIES;
+            for (let i = 0; i < removeCount; i++) {
+                this.lastNotifications.delete(sorted[i][0]);
+            }
+        }
+        for (const [key, ts] of Array.from(this.deliveryFailureWarnAt.entries())) {
+            if (now - ts >= DELIVERY_FAILURE_WARN_INTERVAL_MS) {
+                this.deliveryFailureWarnAt.delete(key);
+            }
+        }
+    }
+
+    /**
+     * 未送达日志节流：同一去重键在节流间隔内只允许写一条 warn
+     * @param {string} key - 去重键
+     * @param {number} now - 当前时间戳
+     * @returns {boolean} 是否允许写日志
+     */
+    shouldLogDeliveryFailure(key, now = Date.now()) {
+        const last = this.deliveryFailureWarnAt.get(key);
+        if (last !== undefined && now - last < DELIVERY_FAILURE_WARN_INTERVAL_MS) {
+            return false;
+        }
+        this.deliveryFailureWarnAt.set(key, now);
+        return true;
+    }
+
+    /**
+     * 清除指定通知类型的去重记录（按 type + level 默认键）
+     * 用于恢复通知送达后，允许后续同类故障再次提醒用户，不被 5 分钟去重静默吞掉
+     * @param {string[]} types - 通知类型列表
+     */
+    clearDeduplication(types = [], prefixes = []) {
+        if (Array.isArray(types)) {
+            for (const type of types) {
+                for (const level of Object.keys(this.levels)) {
+                    this.lastNotifications.delete(`${type}_${level}`);
+                }
+            }
+        }
+        if (Array.isArray(prefixes)) {
+            for (const prefix of prefixes) {
+                if (!prefix) {
+                    continue;
+                }
+                for (const key of Array.from(this.lastNotifications.keys())) {
+                    if (key.startsWith(prefix)) {
+                        this.lastNotifications.delete(key);
+                    }
+                }
+            }
+        }
     }
 
     /**

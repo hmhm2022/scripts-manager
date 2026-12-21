@@ -852,7 +852,13 @@ class ScriptManager {
       const heartbeatLogging = document.getElementById('heartbeat-logging');
 
       if (heartbeatEnabled) heartbeatEnabled.checked = this.settings.heartbeatEnabled !== false;
-      if (heartbeatInterval) heartbeatInterval.value = this.settings.heartbeatInterval || 10000;
+      if (heartbeatInterval) {
+        heartbeatInterval.value = String(this.snapToOption(
+          this.settings.heartbeatInterval,
+          [10000, 15000, 30000, 60000, 120000, 300000],
+          60000
+        ));
+      }
       if (heartbeatFailureThreshold) heartbeatFailureThreshold.value = this.settings.heartbeatFailureThreshold || 3;
       if (heartbeatNotifications) heartbeatNotifications.checked = this.settings.heartbeatNotifications !== false;
       if (heartbeatLogging) heartbeatLogging.checked = this.settings.heartbeatLogging !== false;
@@ -1005,6 +1011,11 @@ class ScriptManager {
             测试托盘通知
           </button>
           <small class="form-help">点击此按钮测试托盘气球通知功能是否正常工作（需开启Windows通知）</small>
+          <button type="button" class="btn btn-secondary" id="test-urgent-notification-btn">
+            <span class="btn-icon">🚨</span>
+            测试紧急通知
+          </button>
+          <small class="form-help">发送 ERROR 级、非静默、常驻的系统通知并附带错误级托盘气球，用于验证告警能否穿透免打扰模式（不受通知开关限制）</small>
         </div>
 
         <!-- 心跳监控设置 -->
@@ -1025,13 +1036,14 @@ class ScriptManager {
           <div class="form-group" id="heartbeat-settings">
             <label class="form-label">监控间隔</label>
             <select class="form-select" id="heartbeat-interval">
-              <option value="5000">5秒</option>
-              <option value="10000" selected>10秒</option>
+              <option value="10000">10秒</option>
               <option value="15000">15秒</option>
               <option value="30000">30秒</option>
-              <option value="60000">1分钟</option>
+              <option value="60000" selected>1分钟</option>
+              <option value="120000">2分钟</option>
+              <option value="300000">5分钟</option>
             </select>
-            <small class="form-help">心跳检查的时间间隔</small>
+            <small class="form-help">心跳检查的时间间隔（10秒 ~ 5分钟）</small>
           </div>
 
           <div class="form-group" id="heartbeat-threshold-group">
@@ -1163,6 +1175,7 @@ class ScriptManager {
     const cancelBtn = document.getElementById('cancel-btn');
     const saveBtn = document.getElementById('save-settings-btn');
     const testTrayBtn = document.getElementById('test-tray-notification-btn');
+    const testUrgentBtn = document.getElementById('test-urgent-notification-btn');
 
     cancelBtn?.addEventListener('click', () => {
       this.hideModal();
@@ -1184,6 +1197,20 @@ class ScriptManager {
       } catch (error) {
         console.error('测试托盘通知失败:', error);
         this.showNotification('测试托盘通知失败: ' + error.message, 'error');
+      }
+    });
+
+    testUrgentBtn?.addEventListener('click', async () => {
+      try {
+        const result = await window.electronAPI.testUrgentNotification();
+        if (result.success) {
+          this.showNotification('紧急通知测试已发送！请检查系统通知区域', 'success');
+        } else {
+          this.showNotification('紧急通知测试失败: ' + (result.error || '发送失败'), 'error');
+        }
+      } catch (error) {
+        console.error('测试紧急通知失败:', error);
+        this.showNotification('测试紧急通知失败: ' + error.message, 'error');
       }
     });
 
@@ -1387,7 +1414,7 @@ class ScriptManager {
         minimizeToTray: minimizeToTray.checked,
         // 心跳监控设置
         heartbeatEnabled: heartbeatEnabled.checked,
-        heartbeatInterval: parseInt(heartbeatInterval.value),
+        heartbeatInterval: this.clampHeartbeatInterval(heartbeatInterval.value),
         heartbeatFailureThreshold: parseInt(heartbeatFailureThreshold.value),
         heartbeatNotifications: heartbeatNotifications.checked,
         heartbeatLogging: heartbeatLogging.checked
@@ -1661,6 +1688,43 @@ class ScriptManager {
 
 
   /**
+   * 心跳监控间隔钳制到允许范围（10秒 ~ 5分钟），与主进程保持一致
+   * @param {number} value - 期望间隔（毫秒）
+   * @returns {number} 合法间隔
+   */
+  clampHeartbeatInterval(value) {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return 60000;
+    }
+
+    return Math.min(300000, Math.max(10000, Math.round(parsed)));
+  }
+
+  /**
+   * 把值吸附到最近的合法选项（不在网格上时取最近值，避免下拉空白）
+   * @param {number|string} value - 期望值
+   * @param {number[]} options - 升序选项网格
+   * @param {number} fallback - 非法值时的默认选项
+   * @returns {number} 网格中的某个选项
+   */
+  snapToOption(value, options, fallback) {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed)) {
+      return fallback;
+    }
+
+    let best = options[0];
+    for (const option of options) {
+      // 等距时保留较小选项（顺序固定，结果稳定）
+      if (Math.abs(option - parsed) < Math.abs(best - parsed)) {
+        best = option;
+      }
+    }
+    return best;
+  }
+
+  /**
    * 应用心跳监控设置
    */
   async applyHeartbeatSettings(settings) {
@@ -1852,6 +1916,9 @@ class ScriptManager {
       failureThreshold: 3
     };
 
+    // 可见性门控：隐藏时停轮询，回到可见时立刻拉一次再重启
+    this.setupHeartbeatVisibilityGate();
+
     // 立即更新一次心跳状态
     this.updateHeartbeatStatus();
 
@@ -1860,11 +1927,55 @@ class ScriptManager {
   }
 
   /**
+   * 停掉心跳状态刷新定时器（幂等，保证最多只有一个 interval）
+   */
+  stopHeartbeatStatusRefresh() {
+    if (this.heartbeatRefreshInterval) {
+      clearInterval(this.heartbeatRefreshInterval);
+      this.heartbeatRefreshInterval = null;
+    }
+  }
+
+  /**
+   * 安装可见性监听：document.hidden 期间不轮询，回到可见时先拉一次再重启
+   */
+  setupHeartbeatVisibilityGate() {
+    if (typeof document === 'undefined' || this._heartbeatVisibilityHandler) {
+      return;
+    }
+
+    this._heartbeatVisibilityHandler = () => {
+      if (document.hidden) {
+        this.stopHeartbeatStatusRefresh();
+      } else {
+        // 先立刻拉一次，再按当前配置重启 interval
+        this.updateHeartbeatStatus();
+        this.setupHeartbeatStatusRefresh();
+      }
+    };
+
+    document.addEventListener('visibilitychange', this._heartbeatVisibilityHandler);
+  }
+
+  /**
    * 设置心跳状态刷新定时器
    */
   async setupHeartbeatStatusRefresh() {
     const refreshToken = (this.heartbeatRefreshToken || 0) + 1;
     this.heartbeatRefreshToken = refreshToken;
+
+    // 页面不可见时不轮询（typeof 保护：测试会抽出来在无 DOM 环境执行）
+    if (typeof document !== 'undefined' && document.hidden) {
+      return;
+    }
+
+    const clampInterval = (value) => {
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        return 60000;
+      }
+      return Math.min(300000, Math.max(10000, Math.round(parsed)));
+    };
 
     const replaceRefreshInterval = (refreshInterval) => {
       if (this.heartbeatRefreshInterval) {
@@ -1886,11 +1997,15 @@ class ScriptManager {
         return;
       }
 
-      let refreshInterval = 30000; // 默认30秒
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
+
+      let refreshInterval = 60000; // 默认1分钟
 
       if (result.success && result.status) {
         // 使用心跳监控的间隔作为状态栏刷新间隔
-        refreshInterval = result.status.interval || 10000; // 默认10秒
+        refreshInterval = clampInterval(result.status.interval || 60000);
       }
 
       console.log(`设置状态栏刷新间隔: ${refreshInterval}ms (${refreshInterval/1000}秒)`);
@@ -1904,8 +2019,12 @@ class ScriptManager {
       }
 
       console.error('设置心跳状态刷新失败:', error);
-      // 降级到默认30秒刷新
-      replaceRefreshInterval(30000);
+      // 隐藏时不要在后台建轮询定时器
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
+      // 降级到默认1分钟刷新
+      replaceRefreshInterval(60000);
     }
   }
 

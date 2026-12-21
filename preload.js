@@ -52,6 +52,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   isDev: isDevMode,
   openTestConsole: () => ipcRenderer.invoke('open-test-console'),
   testSystemNotification: () => ipcRenderer.invoke('test-system-notification'),
+  testUrgentNotification: () => ipcRenderer.invoke('test-urgent-notification'),
   checkNotificationPermission: () => ipcRenderer.invoke('check-notification-permission'),
 
   // 工具函数

@@ -19,6 +19,7 @@ class NotificationManager {
         this.lastNotifications = new Map(); // 去重机制
         this.deduplicationWindow = 5 * 60 * 1000; // 5分钟去重窗口
         this.deliveryFailureWarnAt = new Map(); // 未送达日志节流（去重键 -> 上次写 warn 时间戳）
+        this._balloonListenerTray = null; // 已绑定气球事件监听的 Tray 实例
 
         // 通知级别配置
         this.levels = {
@@ -114,6 +115,27 @@ class NotificationManager {
      */
     setTray(tray) {
         this.tray = tray;
+    }
+
+    /**
+     * 为同一个 Tray 实例只绑定一次气球事件监听，
+     * 避免每次发送通知都挂 once('balloon-click') 导致监听器只增不减。
+     */
+    bindTrayBalloonListeners() {
+        if (!this.tray || this._balloonListenerTray === this.tray) {
+            return;
+        }
+        if (typeof this.tray.on !== 'function') {
+            return;
+        }
+
+        this.tray.on('balloon-show', () => {
+            appLog.info('NotificationManager: 托盘气球通知已显示 - 将持续显示直到手动关闭');
+        });
+        this.tray.on('balloon-click', () => {
+            appLog.info('NotificationManager: 托盘气球通知被点击');
+        });
+        this._balloonListenerTray = this.tray;
     }
 
     /**
@@ -295,6 +317,7 @@ class NotificationManager {
             if (process.platform === 'win32') {
                 appLog.debug('NotificationManager: 发送Windows托盘气球通知');
                 try {
+                    this.bindTrayBalloonListeners();
                     this.tray.displayBalloon({
                         title: notification.title,
                         content: notification.body,
@@ -304,16 +327,6 @@ class NotificationManager {
                         respectQuietTime: false  // 不受勿扰模式影响
                     });
                     appLog.info('NotificationManager: 托盘气球通知已发送');
-
-                    // 添加气球通知事件监听
-                    this.tray.once('balloon-show', () => {
-                        appLog.info('NotificationManager: 托盘气球通知已显示 - 将持续显示直到手动关闭');
-                    });
-
-                    this.tray.once('balloon-click', () => {
-                        appLog.info('NotificationManager: 托盘气球通知被点击');
-                        // 点击时可以执行一些操作，比如显示主窗口
-                    });
 
                     // 移除自动关闭监听，让通知持续显示
                     // this.tray.once('balloon-closed', () => {

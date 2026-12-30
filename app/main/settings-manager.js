@@ -60,6 +60,7 @@ class SettingsManager {
       // 心跳监控设置
       heartbeatEnabled: true,
       heartbeatInterval: 60000, // 60秒（可配范围 10000~300000）
+      heartbeatSettingsVersion: 2, // 用于一次性迁移旧版默认值，避免覆盖用户后续主动选择
       heartbeatFailureThreshold: 3, // 3次失败
       heartbeatNotifications: true,
       heartbeatLogging: true,
@@ -75,11 +76,32 @@ class SettingsManager {
 
       console.log('SettingsManager: 开始读取设置数据文件:', this.dataFile);
       const data = await fs.readFile(this.dataFile, 'utf8');
-      this.settings = JSON.parse(data);
+      const parsedSettings = JSON.parse(data);
+
+      // 一次性迁移旧版默认心跳间隔（10000ms -> 60000ms）：
+      // 旧版没有 heartbeatSettingsVersion 标记，仅在首次读取时迁移；
+      // 迁移后写入版本标记，之后用户主动选择的 10000ms 不再被覆盖。
+      let needsPersist = false;
+      if (parsedSettings.heartbeatSettingsVersion === undefined) {
+        if (parsedSettings.heartbeatInterval === 10000) {
+          parsedSettings.heartbeatInterval = 60000;
+          console.log('SettingsManager: 旧配置 heartbeatInterval=10000 已迁移为 60000');
+        }
+        parsedSettings.heartbeatSettingsVersion = 2;
+        needsPersist = true;
+      }
 
       // 确保所有默认设置字段都存在
       const defaultSettings = this.getDefaultSettings();
-      this.settings = { ...defaultSettings, ...this.settings };
+      this.settings = { ...defaultSettings, ...parsedSettings };
+
+      if (needsPersist) {
+        try {
+          await fs.writeFile(this.dataFile, JSON.stringify(this.settings, null, 2), 'utf8');
+        } catch (persistError) {
+          console.error('SettingsManager: 迁移设置后保存失败:', persistError.message);
+        }
+      }
 
       console.log('SettingsManager: 成功读取设置数据');
       return { success: true, settings: this.settings };

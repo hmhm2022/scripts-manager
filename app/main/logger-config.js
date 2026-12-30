@@ -88,7 +88,7 @@ class LoggerConfig {
         };
 
         // 日志格式（北京时间）
-        this.heartbeatLog.transports.file.format = '[{y}-{m}-{d} {h}:{i}:{s}.{ms}] [{level}] {component}: {text}';
+        this.heartbeatLog.transports.file.format = '[{y}-{m}-{d} {h}:{i}:{s}.{ms}] [{level}] {text}';
 
         // 禁用心跳日志的控制台输出（减少干扰）
         this.heartbeatLog.transports.console.level = false;
@@ -112,19 +112,34 @@ class LoggerConfig {
     }
 
     /**
-     * 设置北京时间
+     * 为日志器补齐缺失的默认级别与格式。
+     * 级别和格式由 setupAppLogger / setupHeartbeatLogger 分别配置，这里只补默认值，
+     * 不覆盖已有设置（避免把心跳日志的 console.level=false 改回 debug，或覆盖心跳日志格式）。
      */
     setupBeijingTime(logger) {
-        // 暂时禁用自定义格式化，使用默认格式
-        // 这样可以避免 electron-log 的格式化错误
+        if (!logger || !logger.transports) {
+            return;
+        }
 
-        // 只设置文件路径和基本配置
-        logger.transports.file.level = 'info';
-        logger.transports.console.level = 'debug';
+        const fileTransport = logger.transports.file;
+        if (fileTransport) {
+            if (fileTransport.level === undefined) {
+                fileTransport.level = 'info';
+            }
+            if (!fileTransport.format) {
+                fileTransport.format = '[{y}-{m}-{d} {h}:{i}:{s}.{ms}] [{level}] {text}';
+            }
+        }
 
-        // 使用默认的时间格式
-        logger.transports.file.format = '[{y}-{m}-{d} {h}:{i}:{s}.{ms}] [{level}] {text}';
-        logger.transports.console.format = '[{h}:{i}:{s}.{ms}] [{level}] {text}';
+        const consoleTransport = logger.transports.console;
+        if (consoleTransport) {
+            if (consoleTransport.level === undefined) {
+                consoleTransport.level = 'debug';
+            }
+            if (!consoleTransport.format) {
+                consoleTransport.format = '[{h}:{i}:{s}.{ms}] [{level}] {text}';
+            }
+        }
     }
 
     /**
